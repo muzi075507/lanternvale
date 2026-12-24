@@ -1,0 +1,4 @@
+Bundled fonts: Noto Serif Display, Noto Serif, Noto Sans (subset woff2,
+renamed Lantern Display / Lantern Serif / Lantern Sans in CSS).
+Copyright The Noto Project Authors. Licensed under the SIL Open Font
+License, Version 1.1 — https://openfontlicense.org

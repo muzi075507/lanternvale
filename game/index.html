@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Lanternvale — a tiny open-world courier tale</title>
+<style>
+  /* Storybook type, bundled locally (no network): Noto Serif Display for
+     titles/banners, Noto Serif for dialogue/body, Noto Sans for HUD.
+     Subset woff2 under assets/fonts/, SIL OFL 1.1 — see assets/fonts/OFL.txt. */
+  @font-face{font-family:'Lantern Display';src:url('assets/fonts/display-bold.woff2') format('woff2');font-weight:700;font-display:swap;}
+  @font-face{font-family:'Lantern Display';src:url('assets/fonts/display-semibold.woff2') format('woff2');font-weight:600;font-display:swap;}
+  @font-face{font-family:'Lantern Display';src:url('assets/fonts/display-italic.woff2') format('woff2');font-style:italic;font-display:swap;}
+  @font-face{font-family:'Lantern Serif';src:url('assets/fonts/serif-regular.woff2') format('woff2');font-display:swap;}
+  @font-face{font-family:'Lantern Serif';src:url('assets/fonts/serif-semibold.woff2') format('woff2');font-weight:600;font-display:swap;}
+  @font-face{font-family:'Lantern Serif';src:url('assets/fonts/serif-italic.woff2') format('woff2');font-style:italic;font-display:swap;}
+  @font-face{font-family:'Lantern Sans';src:url('assets/fonts/sans-semibold.woff2') format('woff2');font-weight:600;font-display:swap;}
+  @font-face{font-family:'Lantern Sans';src:url('assets/fonts/sans-bold.woff2') format('woff2');font-weight:700;font-display:swap;}
+  html,body{margin:0;padding:0;background:#16222e;height:100%;overflow:hidden;
+    font-family:'Lantern Serif',Georgia,'Times New Roman',serif;}
+  #wrap{position:fixed;inset:0;display:flex;align-items:center;justify-content:center;
+    background:radial-gradient(1200px 700px at 50% 40%,#24405a,#101a24);}
+  canvas{display:block;box-shadow:0 18px 60px rgba(0,0,0,.55);border-radius:6px;background:#7db35c;}
+</style>
+</head>
+<body>
+<div id="wrap"><canvas id="game" width="1280" height="720"></canvas></div>
+<script type="module" src="src/main.js"></script>
+</body>
+</html>
