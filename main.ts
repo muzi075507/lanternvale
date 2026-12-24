@@ -12,6 +12,7 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { buildDossier, DossierError, type DossierCaps } from './vendor/makefun-game.ts';
 
+const ENTRY_BANNER = 'Lanternvale — a tiny open-world courier tale (make.fun best-open-world-game-20261224-0000)';
 const here = fileURLToPath(new URL('.', import.meta.url));
 const out = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
 
@@ -41,6 +42,7 @@ if (existsSync(join(here, 'screenshots'))) {
 
 const gameStats = countFiles(join(out, 'game'));
 const shotCount = readdirSync(join(out, 'screenshots')).length;
+console.error(ENTRY_BANNER);
 console.error(
   `Lanternvale: copied ${gameStats.files} game files (${gameStats.bytes} bytes) and ${shotCount} screenshots to ${out}`,
 );
