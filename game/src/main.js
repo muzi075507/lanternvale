@@ -1,1876 +1,1912 @@
-// Lanternvale — a tiny open-world courier tale.
-// You are the vale's courier: take delivery quests from the market board,
-// cross the valley on foot, by bicycle or in the parcel cart, talk to the
-// locals, gather stray paper lanterns, and light the festival.
+// Lanternvale — main game logic.
 //
-// Controls: WASD / arrows move · Shift run · E talk / pick up / mount ·
-// Space / J swing sword · M big map · R rain · N skip to dusk ·
-// O toggle presentation overlay · mouse click sets a walk target.
+// This module owns all mutable state and every rule: movement and
+// collision, the six order-locked deliveries, the seventh parcel,
+// notice-board side errands, festival prep, the shop, shortcuts,
+// vehicles, NPC wandering and dialogue, monster combat, lantern
+// collecting, the day cycle, weather, particles, prompts, menus and
+// the screenshot compositions. Drawing is delegated: render.js paints
+// the world / title / HUD / big map from the plain state object `S`
+// assembled here each frame, p0.js paints its boards and menus, and
+// overlay.js paints the presentation layer. Nothing here draws world
+// or HUD detail directly.
 
-import { WORLD, PLACES, BUILDINGS, STALLS, NPCS, QUESTS, LANTERNS, VEHICLES, zoneAt } from './world.js';
 import {
-  makeTerrain, TREES, drawTree, drawBuilding, drawStall, drawFountain,
-  drawLighthouse, drawWindmill, drawMine, drawPerson, drawVehicle, drawBoat, drawSlime,
-  drawHarborProps, roundRect, label, labelBlocked, loadTileArt, drawLanternSprite, drawGiantTree,
-  DECOR, drawDecorItem,
-} from './render.js';
+  WORLD, mulberry, PLACES, ROADS, BUILDINGS, NPCS, QUESTS, LANTERNS,
+  ZONES, zoneAt, VEHICLES,
+} from './world.js';
+import {
+  BOARD, PREP_BOARD, SHOP, SIDE_QUESTS, PREP_GROUPS, MATERIAL_GROUP,
+  SHORTCUTS, SHOP_ITEMS, SEVENTH,
+  drawP0World, drawP0Hud, drawP0Menu,
+} from './p0.js';
+import {
+  actFor, drawStoryStrip, drawHotbar, drawDialogueChoices, drawActCard,
+} from './overlay.js';
 import { initAudio, sfx } from './audio.js';
-import { actFor, drawStoryStrip, drawHotbar, drawDialogueChoices, drawActCard } from './overlay.js';
-import { BOARD, PREP_BOARD, SHOP, SIDE_QUESTS, PREP_GROUPS, MATERIAL_GROUP, SHORTCUTS, SHOP_ITEMS, SEVENTH, drawP0World, drawP0Hud, drawP0Menu } from './p0.js';
+import {
+  assetsReady, drawLabel, drawWorld, drawTitle, drawHud, drawBigMap,
+} from './render.js';
 
-// Bundled storybook fonts (assets/fonts/, OFL): kick off loading now; the
-// render loop picks them up as soon as they arrive, Georgia until then.
-if (document.fonts) {
-  for (const f of ['700 40px "Lantern Display"', '600 20px "Lantern Display"',
-    'italic 20px "Lantern Display"', '20px "Lantern Serif"', '600 20px "Lantern Serif"',
-    'italic 20px "Lantern Serif"', '600 16px "Lantern Sans"', '700 16px "Lantern Sans"']) {
-    document.fonts.load(f).catch(() => { /* fallback stack stays */ });
-  }
-}
+// ------------------------------------------------------------------
+// Constants and small helpers
+// ------------------------------------------------------------------
+
+const VW = 1280;
+const VH = 720;
 const canvas = document.getElementById('game');
 const g = canvas.getContext('2d');
-const VW = canvas.width, VH = canvas.height;
-// Wider view (user feedback: frame felt cramped): the world renders at
-// 0.8x so ~1600x900 world units are visible instead of 1280x720.
-// HUD / banner / dialogue stay in screen space and shrink separately.
-const ZOOM = 0.8, VIEW_W = VW / ZOOM, VIEW_H = VH / ZOOM;
-let terrain = makeTerrain();
-// Tile textures (v6): each loaded tex-*.jpg rebuilds the pre-rendered
-// terrain with its pattern baked in; sprites need no rebuild. With no
-// texture files present nothing reloads and the scene is unchanged.
-loadTileArt(() => { terrain = makeTerrain(); });
-const placeById = Object.fromEntries(PLACES.map((p) => [p.id, p]));
+
 const params = new URLSearchParams(location.search);
+const SHOT = params.get('shot'); // title | p0 | combat | map | null
 
-// Optional AI-generated art (v4): drop files into game/assets/ and they
-// are used automatically — title-bg.jpg behind the title lettering, and
-// region-<zone>.jpg as the backdrop card of each region banner (the
-// ridge banner uses the mine art, the farm banner the fields art).
-// Missing files fail silently and the hand-drawn Canvas scene is used
-// exactly as before, so the game ships fine with an empty assets folder.
-const ASSET_FILES = {
-  title: 'assets/title-bg.jpg',
-  market: 'assets/region-market.jpg',
-  harbor: 'assets/region-harbor.jpg',
-  ridge: 'assets/region-mine.jpg',
-  farm: 'assets/region-fields.jpg',
-  grove: 'assets/region-grove.jpg',
-  festival: 'assets/festival.jpg', // finale card when the vale is lit
-  parchment: 'assets/map-parchment.jpg', // painted frame behind the big map
-};
-const art = {};
-for (const [key, src] of Object.entries(ASSET_FILES)) {
-  const img = new Image();
-  img.onload = () => { art[key] = img; };
-  img.onerror = () => { /* no art for this slot: keep Canvas drawing */ };
-  img.src = src;
-}
-// AI-generated portraits (v5/v6), keyed by speaker id: Mabel the baker,
-// Pell the smith and the Gullspire keeper get dialogue avatars; the
-// courier portrait is the title-screen medallion.
-const PORTRAIT_FILES = {
-  courier: 'assets/npc-courier.jpg',
-  mabel: 'assets/npc-baker.jpg',
-  pell: 'assets/npc-blacksmith.jpg',
-  'gullspire-keeper': 'assets/npc-keeper.jpg',
-};
-const portraits = {};
-for (const [key, src] of Object.entries(PORTRAIT_FILES)) {
-  const img = new Image();
-  img.onload = () => { portraits[key] = img; };
-  img.onerror = () => { /* portrait missing: dialogue stays text-only */ };
-  img.src = src;
-}
-// Draw an image cover-fit into a rect (centre crop), optional slow zoom.
-function drawArtCover(img, x, y, w, h, zoom = 1) {
-  const scale = Math.max(w / img.width, h / img.height) * zoom;
-  const dw = img.width * scale, dh = img.height * scale;
-  g.save();
-  g.beginPath(); g.rect(x, y, w, h); g.clip();
-  g.drawImage(img, x + (w - dw) / 2, y + (h - dh) / 2, dw, dh);
-  g.restore();
+const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
+const lerp = (a, b, t) => a + (b - a) * t;
+const dist = (ax, ay, bx, by) => Math.hypot(bx - ax, by - ay);
+const TAU = Math.PI * 2;
+
+function angleDiff(a, b) {
+  let d = (a - b) % TAU;
+  if (d > Math.PI) d -= TAU;
+  if (d < -Math.PI) d += TAU;
+  return d;
 }
 
-// ---------- state ----------
+// Distance from a point to a segment; used for the river collision.
+function segDist(px, py, ax, ay, bx, by) {
+  const dx = bx - ax;
+  const dy = by - ay;
+  const len2 = dx * dx + dy * dy || 1;
+  const t = clamp(((px - ax) * dx + (py - ay) * dy) / len2, 0, 1);
+  return dist(px, py, ax + dx * t, ay + dy * t);
+}
+
+// Smooth 0..1 ramp between two edges (day-cycle curves).
+function ramp(v, lo, hi) {
+  const t = clamp((v - lo) / (hi - lo), 0, 1);
+  return t * t * (3 - 2 * t);
+}
+
+const placeById = Object.fromEntries(PLACES.map((p) => [p.id, p]));
+const npcDefById = Object.fromEntries(NPCS.map((n) => [n.id, n]));
+const sideById = Object.fromEntries(SIDE_QUESTS.map((q) => [q.id, q]));
+
+// Dialogue portraits: only four painted portraits exist; everyone else
+// gets the plain dialogue box (portrait null).
+const PORTRAITS = {
+  mabel: 'npc-baker',
+  pell: 'npc-blacksmith',
+  'gullspire-keeper': 'npc-keeper',
+  courier: 'npc-courier',
+};
+
+// Which festival-prep group each main delivery feeds on completion.
+// Together with side-quest materials (MATERIAL_GROUP), the +1 light
+// for every finished errand, and +1 sky at every five lanterns, a
+// thorough courier can light all five groups:
+//   light  q2 + q6 + errand bonuses        (need 3)
+//   food   q1 + q3 + buns                  (need 2)
+//   stage  q4 + ribbon + rivets            (need 2)
+//   music  q5 + herbs                      (need 2)
+//   sky    lantern milestones 5 / 10       (need 2)
+const QUEST_PREP = ['food', 'light', 'food', 'stage', 'music', 'light'];
+
+// Who actually receives each side errand at its destination (the
+// `giver` in p0.js is who posted it; the done line is spoken here).
+const SIDE_RECIPIENT = { s1: 'ivy', s2: 'tobin', s3: 'fen', s4: 'mabel' };
+
+// River centreline, shared convention with render.js: the river runs
+// from the north edge to the sea, ~90 wide, crossed by the bridge
+// around (920, 1280). Collision blocks within 45 of the line except
+// on the bridge deck.
+const RIVER = [[1050, 0], [880, 700], [920, 1280], [760, 1650], [560, 1850]];
+const SEA_X = 320; // open water west of this line
+const FOUNTAIN = { x: 1700, y: 1250, r: 58 };
+
+// ------------------------------------------------------------------
+// Game state
+// ------------------------------------------------------------------
+
+const G = {
+  mode: 'title', // 'title' | 'game'
+  time: 0,
+  titleT: 0,
+  dayT: 0.38, // 0.25 sunrise, 0.5 noon, 0.75 sunset, 0 midnight
+  festival: false,
+  festivalCardT: 0,
+  wish: null,
+  wishChoice: false,
+  rain: false,
+  rainAmt: 0,
+  overlay: params.get('overlay') !== '0',
+  bigMap: false,
+  menu: null, // 'board' | 'prep' | 'shop'
+  dialogue: null,
+  actCard: null,
+  banner: null,
+  toast: null,
+  toastQueue: [],
+  prompt: null,
+  zoneId: null,
+  coins: 24,
+  lanternCount: 0, // lanterns currently held (shop currency)
+  lanternsCollected: 0, // lifetime total (milestones / prep sky)
+  deliveries: 0,
+  questIdx: 0,
+  questStage: 'pickup', // 'pickup' | 'deliver'
+  seventhStage: null, // null | 'chapel' | 'wish' | 'done'
+  sideState: {}, // id -> 'pickup' | 'deliver' | 'done'
+  prep: { light: 0, food: 0, stage: 0, music: 0, sky: 0 },
+  shortcuts: { ferry: false, minecart: false, zipline: false },
+  owned: {}, // shop item id -> true (permanent goods)
+  teaT: 0,
+  travel: null, // shortcut ride animation
+  routeTimer: 0,
+  route: null,
+  objective: null,
+  fireworkT: 0,
+  ambientT: 0,
+  shotClock: 0,
+};
+
 const player = {
-  x: 1700, y: 1330, vx: 0, vy: 0, faceX: 0, faceY: 1, moving: false,
-  color: '#c94f4f', hair: '#3a2a1e', phase: 0, stamina: 1,
+  x: 1700, y: 1330, face: 1, moving: false, running: false,
+  swingT: 0, hurtT: 0, vehicle: null, carrying: false, halo: false,
+  stamina: 100, exhausted: false, invulnT: 0, swingCd: 0,
+  kx: 0, ky: 0, // knockback velocity
+  clickTarget: null,
+  phase: 0,
 };
-let vehicle = null; // mounted vehicle object or null
-const vehicles = VEHICLES.map((v) => ({ ...v, angle: -0.4 }));
-const npcs = NPCS.map((n, i) => ({
-  ...n, phase: i * 1.7, tx: n.x, ty: n.y, wait: i * 0.8, moving: false, faceX: 0, faceY: 1,
-  talkIdx: 0,
+
+const cam = { x: 1700, y: 1250, zoom: 0.8 };
+
+// NPC runtime copies: home anchor from world.js plus wander state.
+const npcs = NPCS.map((def, i) => ({
+  id: def.id, name: def.name, role: def.role,
+  x: def.x, y: def.y, homeX: def.x, homeY: def.y, r: def.r,
+  color: def.color, lines: def.lines,
+  face: i % 2 ? -1 : 1, moving: false, phase: i * 1.7,
+  talking: false, talkCount: 0,
+  tx: def.x, ty: def.y, waitT: (i * 0.9) % 3,
 }));
 const npcById = Object.fromEntries(npcs.map((n) => [n.id, n]));
-function speakerName(id) {
-  const n = npcById[id];
-  return n ? n.name + ' · ' + n.role : 'Lanternvale';
-}
-const boats = [
-  { x: 240, y: 1780, color: '#c94f4f', phase: 0, big: true },
-  { x: 160, y: 1560, color: '#3f7f8c', phase: 2.1 },
-  { x: 250, y: 1980, color: '#e0a83c', phase: 4.2 },
+
+// Monster colonies, hand-placed off the delivery roads so fighting is
+// always a choice: grove slimes + mushroom, mine amber slimes + bat,
+// a ridge slime, a harbor slime, strays near windmill, farm, chapel.
+const MONSTER_DEFS = [
+  { kind: 'slime-violet', x: 1440, y: 2190, hp: 3, speed: 96 },
+  { kind: 'slime-teal', x: 1590, y: 2040, hp: 3, speed: 104 },
+  { kind: 'mushroom', x: 1370, y: 2260, hp: 4, speed: 78 },
+  { kind: 'slime-amber', x: 2820, y: 420, hp: 3, speed: 100 },
+  { kind: 'slime-amber', x: 3010, y: 570, hp: 3, speed: 108 },
+  { kind: 'bat', x: 2900, y: 350, hp: 2, speed: 138 },
+  { kind: 'slime-violet', x: 2110, y: 510, hp: 3, speed: 100 },
+  { kind: 'slime-teal', x: 520, y: 1600, hp: 3, speed: 96 },
+  { kind: 'slime-violet', x: 1070, y: 640, hp: 3, speed: 98 },
+  { kind: 'slime-amber', x: 3030, y: 1390, hp: 3, speed: 102 },
+  { kind: 'bat', x: 2430, y: 640, hp: 2, speed: 132 },
 ];
-const lanterns = LANTERNS.map(([x, y]) => ({ x, y, taken: false }));
-let coins = 0, lanternCount = 0, deliveries = 0;
-// v13 P0 state: free side errands, festival prep, shop, shortcuts,
-// seventh parcel. Main quest order stays locked (hao's call).
-const sideState = {}; // id -> 'pickup'|'deliver'|'done'
-const prep = Object.fromEntries(PREP_GROUPS.map((gr) => [gr.id, 0]));
-const shortcuts = { ferry: false, minecart: false, zipline: false };
-const owned = { boots: false, charm: false };
-let teaUntil = -1, menu = null; // 'board'|'prep'|'shop'
-let seventh = 'sealed in your satchel'; let wish = null;
-let questIdx = 0, questStage = 'pickup'; // pickup -> deliver -> (next)
-let festival = false;
-let festivalAt = -1e9; // time the finale lit, for the festival card
-let dialogue = null; // {name, text, until}
-let toast = null;
-let showMap = false, started = false;
-let overlayOn = true; // presentation overlay switch (O key / ?overlay=0)
-let actCard = null; // {act, since} brief act title card, display only
-let dayT = 0.32; // 0..1 across a full day; start mid-morning
-let raining = false;
-let time = 0;
-let walkTarget = null;
+const monsters = MONSTER_DEFS.map((def, i) => ({
+  kind: def.kind, x: def.x, y: def.y, homeX: def.x, homeY: def.y,
+  hp: def.hp, maxHp: def.hp, speed: def.speed,
+  face: 1, phase: i * 2.3, flash: 0, dead: false,
+  tx: def.x, ty: def.y, waitT: i % 3, respawnT: 0, kx: 0, ky: 0,
+}));
+
+const lanterns = LANTERNS.map(([x, y], i) => ({
+  x, y, taken: false, phase: i * 1.31, magnet: 0,
+}));
+
+const vehicles = VEHICLES.map((v) => ({
+  id: v.id, name: v.name, x: v.x, y: v.y,
+  speed: v.speed, color: v.color, ridden: false,
+}));
+let mounted = null; // vehicle object the player is riding, or null
+
 const particles = [];
-const ambient = []; // drifting petals / spray / pollen / fireflies, per zone
-// Light combat: a handful of wild monsters haunt the grove and the mine
-// scree — teal/violet slimes and a mushroom in the grove, amber slimes
-// and a lantern bat at the mine. They wander, hop after the courier up
-// close, and pop into coins (sometimes a paper lantern). The delivery
-// route never requires a fight. `kind` picks the painted sprite; the
-// colours are the hand-drawn fallback jelly.
-const slimes = [
-  { x: 1330, y: 2220, homeX: 1330, homeY: 2220, hp: 30, maxHp: 30, kind: 'slime-teal', color: '#4fb3a9', dark: '#38857e', phase: 0.4 },
-  { x: 1680, y: 2280, homeX: 1680, homeY: 2280, hp: 30, maxHp: 30, kind: 'mushroom', color: '#c94f4f', dark: '#9c3838', phase: 2.2 },
-  { x: 1410, y: 1960, homeX: 1410, homeY: 1960, hp: 42, maxHp: 42, kind: 'slime-violet', color: '#9a6fd9', dark: '#7450b3', phase: 4.1 },
-  { x: 2720, y: 700, homeX: 2720, homeY: 700, hp: 30, maxHp: 30, kind: 'slime-amber', color: '#e08a4c', dark: '#b96a34', phase: 1.3 },
-  { x: 3060, y: 760, homeX: 3060, homeY: 760, hp: 42, maxHp: 42, kind: 'bat', color: '#6a6f8c', dark: '#4a4e66', phase: 3.4 },
-  { x: 2620, y: 380, homeX: 2620, homeY: 380, hp: 30, maxHp: 30, kind: 'slime-violet', color: '#9a6fd9', dark: '#7450b3', phase: 5.2 },
-].map((s) => ({ ...s, vx: 0, vy: 0, faceX: 0, faceY: 1, flash: 0, wait: Math.random() * 2, tx: s.x, ty: s.y, dead: false, respawn: 0 }));
-const drops = []; // {x,y,kind:'coin'|'lantern',value,phase}
-const floaters = []; // damage / reward numbers rising off a hit
-let swingT = -1; // 0..1 while the sword is mid-swing, -1 idle
-let swingCooldown = 0;
-let slimesPopped = 0;
-let currentZone = null;
-let banner = null; // {zone, since} region name banner on zone entry
-const keys = new Set();
+const floaters = [];
+const rng = mulberry(20261224);
 
-// Screenshot staging: ?shot=title|market|harbor|hill|grove|combat|map
-// places the courier mid-quest so each frame shows the world, HUD, route
-// and task together. `title` leaves the title screen up over the market.
-const shot = params.get('shot');
-if (params.get('overlay') === '0') overlayOn = false;
-if (shot) {
-  started = shot !== 'title';
-  const stage = {
-    title:  { x: 1700, y: 1330, quest: 0, stage: 'pickup', day: 0.36 },
-    market: { x: 1580, y: 1350, quest: 0, stage: 'deliver', day: 0.34 },
-    harbor: { x: 330, y: 1550, quest: 1, stage: 'pickup', day: 0.42 },
-    hill:   { x: 2180, y: 880,  quest: 4, stage: 'deliver', day: 0.72 },
-    grove:  { x: 1500, y: 2060, quest: 5, stage: 'pickup',  day: 0.78 },
-    combat: { x: 2580, y: 820, quest: 3, stage: 'pickup', day: 0.4 },
-    map:    { x: 1700, y: 1250, quest: 2, stage: 'deliver', day: 0.36, map: true },
-    p0:     { x: 1660, y: 1460, quest: 2, stage: 'pickup', day: 0.62 },
-    board:  { x: 1588, y: 1280, quest: 0, stage: 'pickup', day: 0.4 },
-    shop:   { x: 1700, y: 1280, quest: 0, stage: 'pickup', day: 0.4 },
-  }[shot];
-  if (stage) {
-    player.x = stage.x; player.y = stage.y;
-    questIdx = stage.quest; questStage = stage.stage;
-    dayT = stage.day; showMap = !!stage.map;
-    coins = 64; lanternCount = 7; deliveries = stage.quest;
-    if (shot === 'board') menu = 'board';
-    if (shot === 'shop') menu = 'shop';
-    if (shot === 'p0') {
-      sideState.s1 = 'deliver'; sideState.s2 = 'pickup'; sideState.s4 = 'done';
-      prep.light = 3; prep.food = 2; prep.stage = 1; prep.music = 1;
-      shortcuts.ferry = true;
-    }
-    if (shot === 'harbor') { vehicle = vehicles[2]; vehicle.x = player.x; vehicle.y = player.y; }
-    if (shot === 'market') { vehicle = vehicles[1]; vehicle.x = 1620; vehicle.y = 1210; }
-    if (shot === 'combat') {
-      // Freeze the money frame: sword mid-arc, one slime flashing with a
-      // damage number over it, a second hopping in, coins on the scree.
-      player.faceX = 1; player.faceY = 0.25;
-      swingT = 0.62;
-      const [a, b] = [slimes[3], slimes[4]];
-      a.x = player.x + 92; a.y = player.y + 26; a.hp = 14; a.flash = 0.12;
-      a.faceX = -1; a.faceY = 0;
-      b.x = player.x + 168; b.y = player.y - 168; b.hp = 42;
-      b.faceX = -0.9; b.faceY = 0.4;
-      slimes[5].x = player.x - 272; slimes[5].y = player.y + 132;
-      floaters.push({ x: a.x + 6, y: a.y - 92, text: '-16', c: '#fff3d6', life: 0.18, max: 1.05, big: true });
-      floaters.push({ x: player.x - 60, y: player.y - 108, text: '+6 coins', c: '#ffd66e', life: 0.3, max: 1.15 });
-      drops.push({ x: player.x - 88, y: player.y + 64, kind: 'coin', value: 6, phase: 1 });
-      drops.push({ x: player.x + 150, y: player.y + 118, kind: 'lantern', value: 3, phase: 3 });
-    }
-    if (shot !== 'combat' && shot !== 'title' && shot !== 'p0') {
-      const q = QUESTS[questIdx];
-      dialogue = {
-        avatar: questStage === 'pickup' ? q.askSpeaker : q.doneSpeaker,
-        name: speakerName(questStage === 'pickup' ? q.askSpeaker : q.doneSpeaker),
-        text: '"' + (questStage === 'pickup' ? q.askLines : q.doneLines).join(' ') + '"',
-        until: 1e9,
-      };
-    }
-    // Hold the region banner up in staged shots, as if just arrived.
-    currentZone = zoneAt(player.x, player.y);
-    if (started && shot !== 'combat' && shot !== 'p0') banner = { zone: currentZone, since: -1.1, hold: true };
+// ------------------------------------------------------------------
+// Feedback helpers: toasts, floaters, particles, banners
+// ------------------------------------------------------------------
+
+function toast(text) {
+  if (G.toast && G.time - G.toast.since < 1.2) {
+    G.toastQueue.push(text);
+    if (G.toastQueue.length > 3) G.toastQueue.shift();
+  } else {
+    G.toast = { text, since: G.time };
   }
 }
 
-function prepDone() { return PREP_GROUPS.filter((gr) => prep[gr.id] >= gr.need).length; }
-function addPrep(group, n = 1) {
-  const gr = PREP_GROUPS.find((x) => x.id === group);
-  if (!gr || prep[group] >= gr.need) return;
-  prep[group] = Math.min(gr.need, prep[group] + n);
-  if (prep[group] >= gr.need) showToast('Festival prep: ' + gr.name + ' lit! ' + prepDone() + '/' + PREP_GROUPS.length);
-}
-function sideTargets() {
-  return SIDE_QUESTS.filter((q) => sideState[q.id] && sideState[q.id] !== 'done')
-    .map((q) => ({ ...placeById[sideState[q.id] === 'pickup' ? q.from : q.to], quest: q }));
-}
-function near(x, y, d = 120) { return Math.hypot(x - player.x, y - player.y) < d; }
-
-function questTarget() {
-  if (questIdx >= QUESTS.length) {
-    if (seventh === 'take it to Hilltop Chapel') return placeById.chapel;
-    if (seventh && seventh !== 'sealed in your satchel') return placeById.market;
-    return null;
+function updateToast() {
+  if (G.toast && G.time - G.toast.since > 3.4) {
+    G.toast = G.toastQueue.length
+      ? { text: G.toastQueue.shift(), since: G.time }
+      : null;
   }
-  const q = QUESTS[questIdx];
-  return placeById[questStage === 'pickup' ? q.from : q.to];
 }
 
-function say(name, text, secs = 5.5, avatar = null) {
-  dialogue = { name, text, until: time + secs, avatar };
+function floater(x, y, text, color = '#ffd66e') {
+  floaters.push({ x, y, text, color, t: 0 });
+  if (floaters.length > 24) floaters.shift();
 }
-function showToast(text) { toast = { text, until: time + 3.2 }; }
 
-function burst(x, y, colors, n = 26) {
+const PARTICLE_CAP = 640;
+function spawnParticle(p) {
+  if (particles.length >= PARTICLE_CAP) particles.shift();
+  particles.push({
+    x: p.x, y: p.y, vx: p.vx || 0, vy: p.vy || 0,
+    t: p.t || 0, life: p.life || 1, color: p.color || '#ffd66e',
+    size: p.size || 4, kind: p.kind || 'spark', grav: p.grav || 0,
+  });
+}
+
+function burst(x, y, n, color, kind = 'spark', speed = 130, life = 0.8) {
   for (let i = 0; i < n; i++) {
-    const a = Math.random() * Math.PI * 2, sp = 40 + Math.random() * 150;
-    particles.push({
-      x, y, vx: Math.cos(a) * sp, vy: Math.sin(a) * sp - 90,
-      life: 0, max: 0.8 + Math.random() * 0.9,
-      c: colors[i % colors.length], s: 2.5 + Math.random() * 3.5,
+    const a = rng() * TAU;
+    const s = speed * (0.35 + rng() * 0.85);
+    spawnParticle({
+      x, y, vx: Math.cos(a) * s, vy: Math.sin(a) * s - 46,
+      life: life * (0.6 + rng() * 0.8), color,
+      size: 3 + rng() * 4, kind, grav: kind === 'coin' ? 260 : 60,
     });
   }
 }
 
-// ---------- input ----------
-addEventListener('keydown', (e) => {
-  initAudio();
-  const k = e.key.toLowerCase();
-  keys.add(k);
-  if (!started && (k === 'enter' || k === ' ')) { started = true; return; }
-  if ((k === ' ' || k === 'j') && started && !showMap) swingSword();
-  if (k === 'm') showMap = !showMap;
-  if (k === 'r') { raining = !raining; showToast(raining ? 'Rain rolls over the vale…' : 'The rain eases off.'); }
-  if (k === 'n') { dayT = 0.74; showToast('Dusk settles over Lanternvale.'); }
-  if (k === 'o') { overlayOn = !overlayOn; showToast(overlayOn ? 'Overlay on (O)' : 'Overlay off (O)'); }
-  if (menu && ['1', '2', '3', '4'].includes(k)) { menuChoose(Number(k) - 1); return; }
-  if (menu && (k === 'escape' || k === 'e')) { menu = null; return; }
-  if (seventh === 'choose your wish' && ['1', '2', '3'].includes(k)) {
-    wish = SEVENTH.wishes[Number(k) - 1];
-    seventh = null; festival = true; festivalAt = time; dayT = 0.79;
-    say('The Seventh Parcel', '"Write yours." Your lantern rises: \u201c' + wish + '\u201d', 8);
-    showToast('Festival night! Every lantern in the vale is lit.');
-    return;
-  }
-  if ((k === '1' || k === '2') && dialogue && time < dialogue.until) {
-    dialogue = { ...dialogue, until: time + 5.5,
-      text: k === '1' ? '"On my way — the festival won\'t light itself!"'
-        : '"Tell me more when the lanterns are lit, courier."' };
-  }
-  if (k === 'e') interact();
-  if (['arrowup', 'arrowdown', 'arrowleft', 'arrowright', ' '].includes(k)) e.preventDefault();
-});
-addEventListener('keyup', (e) => keys.delete(e.key.toLowerCase()));
-canvas.addEventListener('pointerdown', (e) => {
-  initAudio();
-  if (!started) { started = true; return; }
-  const r = canvas.getBoundingClientRect();
-  const mx = (e.clientX - r.left) * (VW / r.width);
-  const my = (e.clientY - r.top) * (VH / r.height);
-  if (showMap) { showMap = false; return; }
-  const cam = camera();
-  walkTarget = { x: cam.x + mx / ZOOM, y: cam.y + my / ZOOM };
-});
-
-function nearest(list, maxDist, filter = () => true) {
-  let best = null, bd = maxDist;
-  for (const item of list) {
-    if (!filter(item)) continue;
-    const d = Math.hypot(item.x - player.x, item.y - player.y);
-    if (d < bd) { bd = d; best = item; }
-  }
-  return best;
-}
-
-// One sword swing: hits every slime inside the facing arc, knocks it
-// back, floats the damage number, and pops it into drops at zero hp.
-function swingSword() {
-  if (swingCooldown > 0 || vehicle) return;
-  swingT = 0;
-  swingCooldown = 0.42;
-  sfx.swing();
-  const face = Math.atan2(player.faceY, player.faceX);
-  for (const s of slimes) {
-    if (s.dead) continue;
-    const dx = s.x - player.x, dy = s.y - player.y;
-    const d = Math.hypot(dx, dy);
-    if (d > 128) continue;
-    let da = Math.atan2(dy, dx) - face;
-    while (da > Math.PI) da -= Math.PI * 2;
-    while (da < -Math.PI) da += Math.PI * 2;
-    if (Math.abs(da) > 1.35) continue;
-    const dmg = 14 + Math.floor(Math.random() * 7);
-    s.hp -= dmg;
-    s.flash = 0.16;
-    s.vx += (dx / (d || 1)) * 340;
-    s.vy += (dy / (d || 1)) * 340;
-    floaters.push({
-      x: s.x + (Math.random() - 0.5) * 22, y: s.y - 88,
-      text: '-' + dmg, c: '#fff3d6', life: 0, max: 1.0, big: true,
+function hearts(x, y, n = 6) {
+  for (let i = 0; i < n; i++) {
+    spawnParticle({
+      x: x + (rng() - 0.5) * 44, y: y - 34 - rng() * 16,
+      vx: (rng() - 0.5) * 26, vy: -46 - rng() * 34,
+      life: 1.1 + rng() * 0.6, color: '#e2574c',
+      size: 6 + rng() * 4, kind: 'heart', grav: -24,
     });
-    burst(s.x, s.y - 26, [s.color, '#ffd66e', '#ffffff'], 14);
-    if (s.hp <= 0) {
-      s.dead = true;
-      s.respawn = 26;
-      slimesPopped++;
-      sfx.pop(); setTimeout(() => sfx.coin(), 140);
-      burst(s.x, s.y - 24, [s.color, s.dark, '#ffd66e', '#fff3d6'], 34);
-      const coinValue = 5 + Math.floor(Math.random() * 6);
-      drops.push({ x: s.x, y: s.y + 8, kind: 'coin', value: coinValue, phase: Math.random() * 6 });
-      if (Math.random() < 0.4) {
-        drops.push({ x: s.x + 34, y: s.y + 22, kind: 'lantern', value: 3, phase: Math.random() * 6 });
-      }
-      floaters.push({
-        x: s.x, y: s.y - 118, text: 'POP!', c: '#ffd66e', life: 0, max: 1.15, big: true,
-      });
-      if (slimesPopped === 1) showToast('Monster popped! Space / J swings your sword.');
-    } else {
-      sfx.hit();
-    }
   }
 }
 
-function menuChoose(i) {
-  if (menu === 'board') {
-    const q = SIDE_QUESTS[i];
-    if (!q || sideState[q.id]) { showToast(q && sideState[q.id] === 'done' ? 'Already done.' : 'Already on your list.'); return; }
-    sideState[q.id] = 'pickup'; sfx.pickup();
-    showToast('Errand accepted: ' + q.title + ' — pick up at ' + placeById[q.from].name);
-    menu = null;
-  } else if (menu === 'shop') {
-    const it = SHOP_ITEMS[i];
-    if (!it) return;
-    if (owned[it.id]) { showToast('Already yours.'); return; }
-    if (it.currency === 'coins' && coins < it.cost) { showToast('Not enough coins.'); return; }
-    if (it.currency === 'lanterns' && lanternCount < it.cost) { showToast('Not enough lanterns.'); return; }
-    if (it.currency === 'coins') coins -= it.cost; else lanternCount -= it.cost;
-    if (it.id === 'roll') player.stamina = 1;
-    if (it.id === 'tea') teaUntil = time + 60;
-    if (it.id === 'boots' || it.id === 'charm') owned[it.id] = true;
-    sfx.coin(); showToast(it.name + ' — ' + it.desc);
+function showBanner(zone) {
+  G.banner = { zone, since: G.time };
+}
+
+function showActCard() {
+  G.actCard = { since: G.time, act: actFor(G.questIdx, G.festival) };
+}
+
+// ------------------------------------------------------------------
+// Festival prep
+// ------------------------------------------------------------------
+
+function prepDoneCount() {
+  return PREP_GROUPS.filter((gr) => G.prep[gr.id] >= gr.need).length;
+}
+
+function feedPrep(groupId, amount = 1, why = '') {
+  const group = PREP_GROUPS.find((gr) => gr.id === groupId);
+  if (!group) return;
+  const before = G.prep[groupId];
+  G.prep[groupId] = Math.min(group.need, before + amount);
+  if (before < group.need && G.prep[groupId] >= group.need) {
+    toast(`🏮 ${group.name} ready — new lights over the plaza!`);
+    sfx.bell();
+    burst(placeById.market.x, placeById.market.y - 60, 22, '#ffd66e');
+  } else if (G.prep[groupId] > before && why) {
+    toast(`${group.icon} ${group.name} ${G.prep[groupId]}/${group.need} — ${why}`);
   }
 }
 
-function interact() {
-  if (menu) { menu = null; return; }
-  if (!started) { started = true; return; }
-  // Boards/stall first when standing right at them (they sit inside
-  // the market quest radius).
-  if (near(BOARD.x, BOARD.y, 78)) { menu = 'board'; sfx.talk(); return; }
-  if (near(PREP_BOARD.x, PREP_BOARD.y, 78)) { menu = 'prep'; sfx.talk(); return; }
-  if (near(SHOP.x, SHOP.y - 46, 78)) { menu = 'shop'; sfx.talk(); return; }
-  // Main quest pickup / delivery (order-locked chain)
-  const target = questTarget();
-  if (questIdx < QUESTS.length && target && Math.hypot(target.x - player.x, target.y - player.y) < 190) {
-    const q = QUESTS[questIdx];
-    if (questStage === 'pickup') {
-      questStage = 'deliver';
-      sfx.pickup();
-      say(speakerName(q.askSpeaker) + ' — picked up ' + q.item,
-        '"' + q.askLines.join(' ') + '"', 5.5, q.askSpeaker);
-      burst(player.x, player.y - 40, ['#f6c453', '#fff3d6'], 16);
-      return;
-    }
-    coins += q.pay; deliveries++; addPrep(['food', 'light', 'food', 'stage', 'music', 'sky'][questIdx] || 'light');
-    sfx.deliver(); setTimeout(() => sfx.coin(), 260);
-    burst(target.x, target.y - 60, ['#f6c453', '#e2574c', '#7a9a4d', '#3f7f8c'], 42);
-    say(speakerName(q.doneSpeaker) + ' — ' + q.title + ' delivered! +' + q.pay + ' coins',
-      '"' + q.doneLines.join(' ') + '"', 7, q.doneSpeaker);
-    questIdx++; questStage = 'pickup';
-    if (questIdx === 2 || questIdx === 4) {
-      const act = actFor(questIdx, false);
-      setTimeout(() => { actCard = { act, since: time }; }, 2400);
-    }
-    if (questIdx >= QUESTS.length) {
-      seventh = 'take it to Hilltop Chapel';
-      setTimeout(() => say('The Seventh Parcel', '"' + SEVENTH.hook + '" Sister Wren is waiting at the chapel.', 8), 2600);
-      showToast('The seventh parcel stirs in your satchel…');
-    }
-    return;
+// ------------------------------------------------------------------
+// Dialogue
+//
+// A dialogue is a queue of { npcId, text } lines. The current line is
+// mirrored into S.dialogue for render.js. onDone fires exactly once,
+// however the conversation ends (E through the last line, Space, or
+// the "On my way!" reply), so quest hand-offs cannot be skipped past.
+// ------------------------------------------------------------------
+
+function speakerInfo(npcId) {
+  if (npcId === 'courier') {
+    return { name: 'You', role: 'Courier of Lanternvale', portrait: PORTRAITS.courier };
   }
-  // Seventh parcel: after six deliveries, chapel then market wish.
-  if (seventh === 'take it to Hilltop Chapel' && near(placeById.chapel.x, placeById.chapel.y, 190)) {
-    seventh = 'bring the blank lantern to the market';
-    say('Sister Wren · Hilltop Chapel', '"' + SEVENTH.chapel + '"', 8, 'wren');
-    burst(player.x, player.y - 50, ['#ffd66e', '#fff3d6'], 30);
-    return;
-  }
-  if (seventh === 'bring the blank lantern to the market' && near(placeById.market.x, placeById.market.y, 190)) {
-    seventh = 'choose your wish';
-    say('The Seventh Parcel', 'Write your wish:  1 Stay.   2 Go and see.   3 Come back.', 12);
-    return;
-  }
-  // Side errands: pickup / deliver at their places, any order.
-  for (const t of sideTargets()) {
-    if (!near(t.x, t.y, 190)) continue;
-    const q = t.quest;
-    if (sideState[q.id] === 'pickup') {
-      sideState[q.id] = 'deliver'; sfx.pickup();
-      say(q.title, '"' + q.ask + '" Carry ' + q.item + ' to ' + placeById[q.to].name + '.', 6, q.giver);
-    } else {
-      sideState[q.id] = 'done'; coins += q.pay;
-      sfx.deliver(); setTimeout(() => sfx.coin(), 220);
-      burst(t.x, t.y - 50, ['#57b6cf', '#ffd66e', '#fff3d6'], 34);
-      say(q.title + ' done! +' + q.pay + ' coins', '"' + q.done + '"', 7, q.giver);
-      if (q.material && MATERIAL_GROUP[q.material]) addPrep(MATERIAL_GROUP[q.material]);
-      if (q.unlocks && !shortcuts[q.unlocks]) {
-        shortcuts[q.unlocks] = true;
-        const sc = SHORTCUTS.find((x) => x.id === q.unlocks);
-        setTimeout(() => showToast('Shortcut open: ' + sc.name + ' ⇄'), 900);
-      }
-    }
-    return;
-  }
-  // Boards + stall menus
-  if (near(BOARD.x, BOARD.y, 130)) { menu = 'board'; sfx.talk(); return; }
-  if (near(PREP_BOARD.x, PREP_BOARD.y, 130)) { menu = 'prep'; sfx.talk(); return; }
-  if (near(SHOP.x, SHOP.y - 46, 130)) { menu = 'shop'; sfx.talk(); return; }
-  // Shortcuts: teleport between ends; zipline rigs for coins.
-  for (const sc of SHORTCUTS) {
-    for (const [from, to] of [[sc.a, sc.b], [sc.b, sc.a]]) {
-      if (!near(from.x, from.y, 110)) continue;
-      if (!shortcuts[sc.id]) {
-        if (sc.cost && coins >= sc.cost) {
-          coins -= sc.cost; shortcuts[sc.id] = true;
-          showToast(sc.name + ' rigged for ' + sc.cost + ' coins!');
-        } else { showToast(sc.name + ' locked — ' + sc.hint); return; }
-      }
-      player.x = to.x; player.y = to.y + 30;
-      if (vehicle) { vehicle.x = player.x; vehicle.y = player.y; }
-      walkTarget = null; sfx.mount();
-      burst(player.x, player.y - 40, ['#7ac74f', '#ffd66e'], 26);
-      showToast(sc.name + ' → ' + to.label);
-      return;
-    }
-  }
-  // Mount / dismount
-  if (vehicle) {
-    player.x = vehicle.x + 34; player.y = vehicle.y + 10;
-    vehicle = null; sfx.mount();
-    showToast('On foot again.');
-    return;
-  }
-  const v = nearest(vehicles, 95);
-  if (v) {
-    vehicle = v; sfx.mount();
-    showToast('Riding the ' + v.name + ' — E to hop off.');
-    return;
-  }
-  // Talk
-  const npc = nearest(npcs, 105);
-  if (npc) {
+  const def = npcDefById[npcId];
+  if (!def) return { name: 'Lanternvale', role: '', portrait: null };
+  return { name: def.name, role: def.role, portrait: PORTRAITS[npcId] || null };
+}
+
+function startDialogue(lines, onDone = null, more = null) {
+  const queue = lines.map((line) =>
+    typeof line === 'string' ? { npcId: 'courier', text: line } : line);
+  if (!queue.length) { if (onDone) onDone(); return; }
+  G.dialogue = { queue, index: 0, onDone, more };
+  const npc = npcById[queue[0].npcId];
+  if (npc) npc.talking = true;
+  sfx.talk();
+}
+
+function dialogueLine() {
+  if (!G.dialogue) return null;
+  const line = G.dialogue.queue[G.dialogue.index];
+  const info = speakerInfo(line.npcId);
+  return { name: info.name, role: info.role, text: line.text, portrait: info.portrait };
+}
+
+function endDialogue() {
+  const d = G.dialogue;
+  if (!d) return;
+  G.dialogue = null;
+  for (const n of npcs) n.talking = false;
+  if (d.onDone) d.onDone();
+}
+
+function advanceDialogue() {
+  const d = G.dialogue;
+  if (!d) return;
+  if (d.index < d.queue.length - 1) {
+    d.index++;
+    for (const n of npcs) n.talking = false;
+    const npc = npcById[d.queue[d.index].npcId];
+    if (npc) npc.talking = true;
     sfx.talk();
-    npc.faceX = Math.sign(player.x - npc.x); npc.faceY = 0.4;
-    // Three lines each; talking again cycles to the next.
-    say(npc.name + ' · ' + npc.role, '"' + npc.lines[npc.talkIdx % npc.lines.length] + '"', 5.5, npc.id);
-    npc.talkIdx++;
+  } else {
+    endDialogue();
   }
 }
 
-// ---------- simulation ----------
-function camera() {
-  if (!started) {
-    // Title backdrop: the living market, drifting in a slow ellipse so
-    // stalls, fountain and lantern light slide behind the lettering.
-    const cx = 1700 + Math.sin(time * 0.07) * 300;
-    const cy = 1240 + Math.cos(time * 0.052) * 130;
-    return {
-      x: Math.max(0, Math.min(WORLD.w - VIEW_W, cx - VIEW_W / 2)),
-      y: Math.max(0, Math.min(WORLD.h - VIEW_H, cy - VIEW_H / 2)),
-    };
+// Overlay reply choices: 1 = "On my way!" (warm close + hearts),
+// 2 = "Tell me more." (next line, or the speaker's extra line).
+function dialogueChoice(which) {
+  const d = G.dialogue;
+  if (!d) return;
+  if (which === 1) {
+    const line = d.queue[d.index];
+    const npc = npcById[line.npcId];
+    hearts(npc ? npc.x : player.x, npc ? npc.y : player.y, 7);
+    endDialogue();
+  } else if (d.index < d.queue.length - 1) {
+    advanceDialogue();
+  } else if (d.more) {
+    const extra = d.more();
+    if (extra) {
+      d.queue.push(extra);
+      advanceDialogue();
+    } else {
+      endDialogue();
+    }
+  } else {
+    endDialogue();
   }
-  return {
-    x: Math.max(0, Math.min(WORLD.w - VIEW_W, player.x - VIEW_W / 2)),
-    y: Math.max(0, Math.min(WORLD.h - VIEW_H, player.y - VIEW_H / 2)),
-  };
 }
 
-function collide(nx, ny) {
-  // Buildings and the sea block movement; roads and meadows are free.
-  if (nx < 395 && ny > 60) return true; // shoreline
+// ------------------------------------------------------------------
+// Collision
+//
+// Buildings are solid rectangles shrunk a little so doorways and
+// eaves stay forgiving; the south-centre door strip of each building
+// is passable so the courier can step right up to a door. The sea
+// (x < 320) and the river block movement except on the bridge deck.
+// Axis-separated movement gives wall sliding for free.
+// ------------------------------------------------------------------
+
+const PLAYER_R = 15;
+
+function blockedAt(x, y) {
+  if (x < 46 || y < 46 || x > WORLD.w - 46 || y > WORLD.h - 46) return true;
+  if (x < SEA_X) return true;
+  // River, unless standing on the bridge deck.
+  const onBridge = y > 1220 && y < 1340 && x > 820 && x < 1020;
+  if (!onBridge) {
+    for (let i = 0; i < RIVER.length - 1; i++) {
+      const [ax, ay] = RIVER[i];
+      const [bx, by] = RIVER[i + 1];
+      if (segDist(x, y, ax, ay, bx, by) < 45) return true;
+    }
+  }
+  if (dist(x, y, FOUNTAIN.x, FOUNTAIN.y) < FOUNTAIN.r + PLAYER_R - 6) return true;
   for (const b of BUILDINGS) {
-    if (Math.abs(nx - b.x) < b.w / 2 + 12 && Math.abs(ny - b.y) < b.h / 2 + 8) return true;
+    const hw = b.w / 2 - 8;
+    const hh = b.h / 2 - 8;
+    const dx = Math.abs(x - b.x);
+    const dy = Math.abs(y - b.y);
+    if (dx < hw + PLAYER_R && dy < hh + PLAYER_R) {
+      // Doorway margin: a notch at the south-centre door.
+      const inDoor = Math.abs(x - b.x) < 26 && y > b.y + hh - 30;
+      if (!inDoor) return true;
+    }
   }
   return false;
 }
 
-function update(dt) {
-  time += dt;
-  if (!shot) dayT = (dayT + dt / 240) % 1; // a full day every 4 minutes
+// Move an entity with wall sliding. Returns true if it actually moved.
+function moveEntity(e, dx, dy) {
+  let moved = false;
+  if (dx !== 0 && !blockedAt(e.x + dx, e.y)) { e.x += dx; moved = true; }
+  if (dy !== 0 && !blockedAt(e.x, e.y + dy)) { e.y += dy; moved = true; }
+  return moved;
+}
 
-  // Region banner: entering a new zone raises its name, open-world style.
-  const zone = zoneAt(player.x, player.y);
-  if (started && zone !== currentZone) {
-    currentZone = zone;
-    banner = { zone, since: time, hold: false };
+// ------------------------------------------------------------------
+// Main quest chain + seventh parcel
+// ------------------------------------------------------------------
+
+function currentQuest() {
+  return G.questIdx < QUESTS.length ? QUESTS[G.questIdx] : null;
+}
+
+// Where the gold beacon points. Pickups anchor on the `from` place
+// (the ask speaker stands nearby, except Sister Wren who sends her
+// candles from the market); deliveries anchor on the recipient NPC.
+function questTarget() {
+  const q = currentQuest();
+  if (q) {
+    if (G.questStage === 'pickup') {
+      const p = placeById[q.from];
+      return { x: p.x, y: p.y, name: p.name, place: p, npcId: q.askSpeaker };
+    }
+    const npc = npcById[q.doneSpeaker];
+    const p = placeById[q.to];
+    return { x: npc.x, y: npc.y, name: p.name, place: p, npcId: q.doneSpeaker };
   }
+  if (G.seventhStage === 'chapel') {
+    const p = placeById.chapel;
+    return { x: p.x, y: p.y, name: p.name, place: p, npcId: 'wren' };
+  }
+  return null;
+}
 
-  // Ambient drift follows the zone the camera is in: blossom petals over
-  // the market, sea spray on the coast, golden pollen over the fields,
-  // fireflies in the grove (brighter after dusk).
-  const cam = camera();
-  if (ambient.length < 58 && Math.random() < dt * 13) {
-    const kind = zone.particle;
-    ambient.push({
-      kind,
-      x: cam.x + Math.random() * VIEW_W, y: cam.y - 20 + Math.random() * 120,
-      vx: 14 + Math.random() * 26, vy: 16 + Math.random() * 30,
-      life: 0, max: 5 + Math.random() * 5, seed: Math.random() * 9,
-      s: kind === 'petal' ? 3.4 + Math.random() * 2.6 : 1.8 + Math.random() * 2.2,
+function nearQuestTarget() {
+  const t = questTarget();
+  if (!t) return false;
+  if (dist(player.x, player.y, t.x, t.y) < 118) return true;
+  const npc = npcById[t.npcId];
+  return npc && dist(player.x, player.y, npc.x, npc.y) < 78;
+}
+
+function questPrompt() {
+  const q = currentQuest();
+  if (q) {
+    if (G.questStage === 'pickup') {
+      const speaker = npcDefById[q.askSpeaker];
+      return `E — Pick up ${q.item} (${speaker.name})`;
+    }
+    const speaker = npcDefById[q.doneSpeaker];
+    return `E — Deliver ${q.item} to ${speaker.name}`;
+  }
+  if (G.seventhStage === 'chapel') return 'E — Open the seventh parcel';
+  return null;
+}
+
+function interactQuest() {
+  const q = currentQuest();
+  if (!q) {
+    if (G.seventhStage === 'chapel') openSeventhParcel();
+    return;
+  }
+  if (G.questStage === 'pickup') {
+    const lines = q.askLines.map((text) => ({ npcId: q.askSpeaker, text }));
+    startDialogue(lines, () => {
+      G.questStage = 'deliver';
+      player.carrying = true;
+      sfx.pickup();
+      toast(`📦 Carrying ${q.item} → ${placeById[q.to].name}`);
+      floater(player.x, player.y - 52, q.item, '#ffe9bd');
+      refreshRoute(true);
+    });
+  } else {
+    const lines = q.doneLines.map((text) => ({ npcId: q.doneSpeaker, text }));
+    const finishedIdx = G.questIdx;
+    startDialogue(lines, () => completeDelivery(q, finishedIdx));
+  }
+}
+
+function completeDelivery(q, finishedIdx) {
+  G.coins += q.pay;
+  G.deliveries++;
+  G.questIdx++;
+  G.questStage = 'pickup';
+  player.carrying = hasSideParcel();
+  sfx.deliver();
+  setTimeout(() => sfx.bell(), 260);
+  floater(player.x, player.y - 56, `+${q.pay} coins`);
+  burst(player.x, player.y - 30, 18, '#ffd66e', 'coin', 120, 0.9);
+  feedPrep(QUEST_PREP[finishedIdx], 1, q.title);
+  if (G.questIdx === 2 || G.questIdx === 4) showActCard();
+  if (G.questIdx >= QUESTS.length) {
+    G.seventhStage = 'chapel';
+    G.questStage = 'deliver'; // the seventh parcel rides in the satchel
+    player.carrying = true;
+    toast(`✉ ${SEVENTH.title} — ${SEVENTH.hook}`);
+    setTimeout(() => toast('Take it up to Hilltop Chapel.'), 3600);
+  } else {
+    toast(`✓ ${q.title} — next: ${QUESTS[G.questIdx].title}`);
+  }
+  refreshRoute(true);
+}
+
+function openSeventhParcel() {
+  startDialogue([
+    { npcId: 'wren', text: 'A seventh parcel. No sender, no address — just your name.' },
+    { npcId: 'courier', text: SEVENTH.chapel },
+  ], () => {
+    G.seventhStage = 'wish';
+    G.wishChoice = true;
+    sfx.bell();
+  });
+}
+
+function chooseWish(index) {
+  if (!G.wishChoice || index < 0 || index >= SEVENTH.wishes.length) return;
+  G.wish = SEVENTH.wishes[index];
+  G.wishChoice = false;
+  G.seventhStage = 'done';
+  G.festival = true;
+  G.festivalCardT = 7;
+  G.questStage = 'pickup';
+  player.carrying = hasSideParcel();
+  showActCard();
+  sfx.deliver();
+  setTimeout(() => sfx.bell(), 300);
+  toast(`✦ Your wish: “${G.wish}” — the festival begins!`);
+  launchFirework(player.x, player.y - 260);
+  launchFirework(player.x - 220, player.y - 340);
+  launchFirework(player.x + 240, player.y - 300);
+  refreshRoute(true);
+}
+
+function launchFirework(x, y) {
+  const colors = ['#ffd66e', '#e2574c', '#57b6cf', '#7ac74f', '#f6a83c', '#c99ae0'];
+  const color = colors[Math.floor(rng() * colors.length)];
+  burst(x, y, 42, color, 'spark', 230, 1.5);
+  burst(x, y, 14, '#fff6e0', 'spark', 120, 1.1);
+}
+
+// ------------------------------------------------------------------
+// Side errands (notice board)
+// ------------------------------------------------------------------
+
+function sideTarget(q) {
+  const stage = G.sideState[q.id];
+  const place = placeById[stage === 'deliver' ? q.to : q.from];
+  return { x: place.x, y: place.y, name: place.name, place };
+}
+
+function hasSideParcel() {
+  return SIDE_QUESTS.some((q) => G.sideState[q.id] === 'deliver');
+}
+
+function activeSideTargets() {
+  return SIDE_QUESTS
+    .filter((q) => G.sideState[q.id] === 'pickup' || G.sideState[q.id] === 'deliver')
+    .map((q) => {
+      const t = sideTarget(q);
+      return { x: t.x, y: t.y, name: q.title };
+    });
+}
+
+function acceptSideQuest(q) {
+  if (G.sideState[q.id]) {
+    toast(G.sideState[q.id] === 'done'
+      ? `✓ ${q.title} is already done.`
+      : `◇ ${q.title} is already on your list.`);
+    return;
+  }
+  G.sideState[q.id] = 'pickup';
+  sfx.pickup();
+  toast(`◇ Errand accepted: ${q.title} → ${placeById[q.from].name}`);
+}
+
+function interactSideQuest(q) {
+  const stage = G.sideState[q.id];
+  if (stage === 'pickup') {
+    startDialogue([{ npcId: q.giver, text: q.ask }], () => {
+      G.sideState[q.id] = 'deliver';
+      player.carrying = true;
+      sfx.pickup();
+      toast(`📦 Carrying ${q.item} → ${placeById[q.to].name}`);
+    });
+  } else if (stage === 'deliver') {
+    const recipient = SIDE_RECIPIENT[q.id] || q.giver;
+    startDialogue([{ npcId: recipient, text: q.done }], () => completeSideQuest(q));
+  }
+}
+
+function completeSideQuest(q) {
+  G.sideState[q.id] = 'done';
+  G.coins += q.pay;
+  player.carrying = Boolean(currentQuest() && G.questStage === 'deliver')
+    || G.seventhStage === 'chapel' || hasSideParcel();
+  sfx.deliver();
+  floater(player.x, player.y - 56, `+${q.pay} coins`);
+  burst(player.x, player.y - 30, 14, '#57b6cf', 'spark', 110, 0.8);
+  toast(`✓ ${q.title} complete!`);
+  const group = MATERIAL_GROUP[q.material];
+  if (group) feedPrep(group, 1, q.title);
+  feedPrep('light', 1, 'errand done'); // every errand strings more light
+  if (q.unlocks && !G.shortcuts[q.unlocks]) {
+    G.shortcuts[q.unlocks] = true;
+    const sc = SHORTCUTS.find((s) => s.id === q.unlocks);
+    setTimeout(() => {
+      toast(`⇄ Shortcut open: ${sc.name} (${sc.a.label} ⇄ ${sc.b.label})`);
+      sfx.bell();
+    }, 900);
+  }
+}
+
+// ------------------------------------------------------------------
+// Shop
+// ------------------------------------------------------------------
+
+function buyItem(item) {
+  if ((item.id === 'boots' || item.id === 'charm') && G.owned[item.id]) {
+    toast(`${item.name} — already yours.`);
+    return;
+  }
+  const purse = item.currency === 'lanterns' ? G.lanternCount : G.coins;
+  if (purse < item.cost) {
+    toast(`Not enough ${item.currency} for ${item.name} (${item.cost}).`);
+    sfx.hit();
+    return;
+  }
+  if (item.currency === 'lanterns') G.lanternCount -= item.cost;
+  else G.coins -= item.cost;
+  sfx.coin();
+  if (item.id === 'roll') {
+    player.stamina = 100;
+    player.exhausted = false;
+    floater(player.x, player.y - 52, 'stamina restored', '#7ac74f');
+    toast('🍞 Warm roll — stamina restored.');
+  } else if (item.id === 'tea') {
+    G.teaT = 60;
+    toast('🍵 Barley tea — +speed for 60s.');
+  } else if (item.id === 'boots') {
+    G.owned.boots = true;
+    toast('🥾 Courier boots — +15% speed, forever.');
+  } else if (item.id === 'charm') {
+    G.owned.charm = true;
+    player.halo = true;
+    burst(player.x, player.y - 40, 20, '#ffd66e');
+    toast('🏮 Lantern charm — your halo glows brighter.');
+  }
+}
+
+// ------------------------------------------------------------------
+// Shortcuts: raft, mine cart, zipline
+// ------------------------------------------------------------------
+
+function nearestShortcutEnd() {
+  let best = null;
+  for (const sc of SHORTCUTS) {
+    for (const [end, other] of [[sc.a, sc.b], [sc.b, sc.a]]) {
+      const d = dist(player.x, player.y, end.x, end.y);
+      if (d < 96 && (!best || d < best.d)) best = { sc, end, other, d };
+    }
+  }
+  return best;
+}
+
+function shortcutPrompt(hit) {
+  const { sc, other } = hit;
+  if (G.shortcuts[sc.id]) return `E — ${sc.name} to ${other.label}`;
+  if (sc.id === 'zipline') return `E — Rig the zipline (${sc.cost} coins)`;
+  return `🔒 ${sc.name} — ${sc.hint}`;
+}
+
+function useShortcut(hit) {
+  const { sc, end, other } = hit;
+  if (!G.shortcuts[sc.id]) {
+    if (sc.id === 'zipline') {
+      if (G.coins < sc.cost) {
+        toast(`Rigging the zipline takes ${sc.cost} coins — you have ${G.coins}.`);
+        sfx.hit();
+        return;
+      }
+      G.coins -= sc.cost;
+      G.shortcuts.zipline = true;
+      sfx.coin();
+      toast('⇄ Zipline rigged — yours forever.');
+    } else {
+      toast(`🔒 ${sc.name} is not open yet. ${sc.hint}.`);
+      return;
+    }
+  }
+  // Ride animation: arc from this end to the other over ~2.5s,
+  // input locked, particle trail behind.
+  G.travel = {
+    sc, t: 0, dur: 2.5,
+    fromX: player.x, fromY: player.y,
+    toX: other.x, toY: other.y,
+    arc: sc.id === 'zipline' ? 130 : sc.id === 'minecart' ? 40 : 12,
+  };
+  player.clickTarget = null;
+  if (sc.id === 'ferry') sfx.splash();
+  else sfx.mount();
+  toast(`${sc.name} → ${other.label}…`);
+}
+
+function updateTravel(dt) {
+  const tr = G.travel;
+  if (!tr) return;
+  tr.t += dt;
+  const k = clamp(tr.t / tr.dur, 0, 1);
+  const ease = k * k * (3 - 2 * k);
+  player.x = lerp(tr.fromX, tr.toX, ease);
+  player.y = lerp(tr.fromY, tr.toY, ease) - Math.sin(k * Math.PI) * tr.arc;
+  player.face = tr.toX >= tr.fromX ? 1 : -1;
+  player.moving = true;
+  player.phase += dt * 9;
+  if (mounted) { mounted.x = player.x; mounted.y = player.y + 16; }
+  const kind = tr.sc.id === 'ferry' ? 'splash' : 'spark';
+  spawnParticle({
+    x: player.x + (rng() - 0.5) * 30, y: player.y + 12,
+    vx: (rng() - 0.5) * 40, vy: 24 + rng() * 40,
+    life: 0.7, color: kind === 'splash' ? '#57b6cf' : '#ffd66e',
+    size: 4 + rng() * 3, kind,
+  });
+  if (k >= 1) {
+    player.y = tr.toY;
+    G.travel = null;
+    player.moving = false;
+    if (tr.sc.id === 'ferry') sfx.splash();
+    toast(`Arrived — ${tr.sc.id === 'ferry' ? 'the far shore' : 'end of the line'}.`);
+    refreshRoute(true);
+  }
+}
+
+// ------------------------------------------------------------------
+// Vehicles
+// ------------------------------------------------------------------
+
+function nearestVehicle() {
+  let best = null;
+  for (const v of vehicles) {
+    if (v.ridden) continue;
+    const d = dist(player.x, player.y, v.x, v.y);
+    if (d < 84 && (!best || d < best.d)) best = { v, d };
+  }
+  return best;
+}
+
+function mountVehicle(v) {
+  mounted = v;
+  v.ridden = true;
+  player.vehicle = v.id.startsWith('bike') ? 'bike' : 'cart';
+  player.clickTarget = null;
+  sfx.mount();
+  toast(`🚲 Riding the ${v.name} — E to hop off.`);
+}
+
+function dismountVehicle() {
+  if (!mounted) return;
+  mounted.x = player.x - player.face * 34;
+  mounted.y = player.y + 18;
+  mounted.ridden = false;
+  toast(`Left the ${mounted.name} here.`);
+  mounted = null;
+  player.vehicle = null;
+  sfx.mount();
+}
+
+// ------------------------------------------------------------------
+// Interaction resolution: one prompt, one E action, sane priority.
+// Quest hand-offs beat errands, which beat boards, shortcuts,
+// vehicles, and finally plain conversation.
+// ------------------------------------------------------------------
+
+function currentInteraction() {
+  if (G.mode !== 'game' || G.dialogue || G.menu || G.bigMap || G.travel || G.wishChoice) {
+    return null;
+  }
+  const options = [];
+  if (mounted) {
+    options.push({ pri: 96, d: 0, prompt: `E — Hop off the ${mounted.name}`, run: dismountVehicle });
+  }
+  if (nearQuestTarget()) {
+    const qt = questTarget();
+    options.push({
+      pri: 100, d: dist(player.x, player.y, qt.x, qt.y),
+      prompt: questPrompt(), run: interactQuest,
     });
   }
-  for (let i = ambient.length - 1; i >= 0; i--) {
-    const p = ambient[i];
-    p.life += dt;
-    p.x += (p.vx + Math.sin(time * 1.6 + p.seed) * 22) * dt;
-    p.y += p.vy * dt + Math.cos(time * 1.3 + p.seed) * 9 * dt;
-    if (p.y > cam.y + VIEW_H + 30 || p.x > cam.x + VIEW_W + 40) ambient.splice(i, 1);
+  for (const q of SIDE_QUESTS) {
+    const stage = G.sideState[q.id];
+    if (stage !== 'pickup' && stage !== 'deliver') continue;
+    const t = sideTarget(q);
+    if (dist(player.x, player.y, t.x, t.y) < 118) {
+      options.push({
+        pri: 90, d: dist(player.x, player.y, t.x, t.y),
+        prompt: stage === 'pickup'
+          ? `E — Pick up ${q.item} (${q.title})`
+          : `E — Deliver ${q.item} (${q.title})`,
+        run: () => interactSideQuest(q),
+      });
+    }
   }
-
-  // NPC wandering
+  if (dist(player.x, player.y, BOARD.x, BOARD.y) < 92) {
+    options.push({ pri: 80, d: dist(player.x, player.y, BOARD.x, BOARD.y), prompt: 'E — Notice Board', run: () => { G.menu = 'board'; sfx.talk(); } });
+  }
+  if (dist(player.x, player.y, PREP_BOARD.x, PREP_BOARD.y) < 92) {
+    options.push({ pri: 80, d: dist(player.x, player.y, PREP_BOARD.x, PREP_BOARD.y), prompt: 'E — Festival Prep Board', run: () => { G.menu = 'prep'; sfx.talk(); } });
+  }
+  if (dist(player.x, player.y, SHOP.x, SHOP.y) < 104) {
+    options.push({ pri: 80, d: dist(player.x, player.y, SHOP.x, SHOP.y), prompt: 'E — Festival Stall', run: () => { G.menu = 'shop'; sfx.talk(); } });
+  }
+  const scHit = nearestShortcutEnd();
+  if (scHit) {
+    options.push({ pri: 70, d: scHit.d, prompt: shortcutPrompt(scHit), run: () => useShortcut(scHit) });
+  }
+  if (!mounted) {
+    const hit = nearestVehicle();
+    if (hit) {
+      // High base priority: the market bike/cart park between the
+      // two boards, and distance weighting still lets a board win
+      // when the courier is standing right in front of it.
+      options.push({
+        pri: 78, d: hit.d,
+        prompt: `E — Ride ${hit.v.name}`,
+        run: () => mountVehicle(hit.v),
+      });
+    }
+  }
+  let nearestNpc = null;
   for (const n of npcs) {
-    n.wait -= dt;
-    const dx = n.tx - n.x, dy = n.ty - n.y;
-    const d = Math.hypot(dx, dy);
-    if (d < 8) {
-      n.moving = false;
-      if (n.wait <= 0) {
-        const a = Math.random() * Math.PI * 2, r = Math.random() * n.r;
-        n.tx = n.x + Math.cos(a) * r * 0.6 + (NPCS[npcs.indexOf(n)].x - n.x) * 0.4;
-        n.ty = n.y + Math.sin(a) * r * 0.6 + (NPCS[npcs.indexOf(n)].y - n.y) * 0.4;
-        n.wait = 1.5 + Math.random() * 3.5;
-      }
-    } else {
-      n.moving = true;
-      n.x += (dx / d) * 52 * dt; n.y += (dy / d) * 52 * dt;
-      n.faceX = dx / d; n.faceY = dy / d;
-    }
+    const d = dist(player.x, player.y, n.x, n.y);
+    if (d < 78 && (!nearestNpc || d < nearestNpc.d)) nearestNpc = { n, d };
+  }
+  if (nearestNpc) {
+    options.push({
+      pri: 50, d: nearestNpc.d,
+      prompt: `E — Talk to ${nearestNpc.n.name}`,
+      run: () => talkToNpc(nearestNpc.n),
+    });
+  }
+  // Priority wins, but distance breaks near-ties: standing on the
+  // delivery cart next to the notice board should offer the cart.
+  options.sort((a, b) => (b.pri - b.d * 0.16) - (a.pri - a.d * 0.16));
+  return options[0] || null;
+}
+
+function talkToNpc(npc) {
+  player.face = npc.x >= player.x ? 1 : -1;
+  npc.face = player.x >= npc.x ? 1 : -1;
+  const line = npc.lines[npc.talkCount % npc.lines.length];
+  npc.talkCount++;
+  startDialogue([{ npcId: npc.id, text: line }], null, () => {
+    const next = npc.lines[npc.talkCount % npc.lines.length];
+    npc.talkCount++;
+    return { npcId: npc.id, text: next };
+  });
+}
+
+// ------------------------------------------------------------------
+// Input
+// ------------------------------------------------------------------
+
+const keys = new Set();
+
+function startGame() {
+  if (G.mode !== 'title') return;
+  initAudio();
+  G.mode = 'game';
+  cam.x = player.x;
+  cam.y = player.y;
+  const zone = zoneAt(player.x, player.y);
+  G.zoneId = zone.id;
+  showBanner(zone);
+  showActCard();
+  toast('📦 First delivery: warm rolls, bakery → inn. Follow the gold light.');
+  refreshRoute(true);
+}
+
+window.addEventListener('keydown', (e) => {
+  const k = e.key.toLowerCase();
+  if ([' ', 'arrowup', 'arrowdown', 'arrowleft', 'arrowright'].includes(k)) {
+    e.preventDefault();
+  }
+  if (e.repeat) { keys.add(k); return; }
+  keys.add(k);
+  initAudio();
+
+  if (G.mode === 'title') {
+    if (k === 'enter' || k === ' ') startGame();
+    return;
   }
 
-  if (!started || showMap) return;
-
-  // Player movement
-  let mx = 0, my = 0;
-  if (keys.has('a') || keys.has('arrowleft')) mx -= 1;
-  if (keys.has('d') || keys.has('arrowright')) mx += 1;
-  if (keys.has('w') || keys.has('arrowup')) my -= 1;
-  if (keys.has('s') || keys.has('arrowdown')) my += 1;
-  if ((mx || my) && walkTarget) walkTarget = null;
-  if (!mx && !my && walkTarget) {
-    const dx = walkTarget.x - player.x, dy = walkTarget.y - player.y;
-    if (Math.hypot(dx, dy) < 14) walkTarget = null;
-    else { mx = dx; my = dy; }
-  }
-  const len = Math.hypot(mx, my);
-  player.moving = len > 0;
-  if (len > 0) {
-    mx /= len; my /= len;
-    const running = (keys.has('shift')) && !vehicle && player.stamina > 0.02;
-    let speed = vehicle ? vehicle.speed : running ? 300 : 185;
-    if (!vehicle && owned.boots) speed *= 1.15;
-    if (time < teaUntil) speed *= 1.18;
-    if (raining && !vehicle) speed *= 0.92;
-    player.stamina = Math.max(0, Math.min(1,
-      player.stamina + (running ? -dt * 0.32 : dt * 0.22)));
-    const nx = player.x + mx * speed * dt;
-    const ny = player.y + my * speed * dt;
-    if (!collide(nx, player.y)) player.x = Math.max(30, Math.min(WORLD.w - 30, nx));
-    if (!collide(player.x, ny)) player.y = Math.max(40, Math.min(WORLD.h - 30, ny));
-    player.faceX = mx; player.faceY = my;
-    if (vehicle) {
-      vehicle.x = player.x; vehicle.y = player.y;
-      vehicle.angle = Math.atan2(my, mx);
-    }
-    if (Math.random() < dt * (vehicle ? 14 : 5)) {
-      particles.push({
-        x: player.x - mx * 16, y: player.y + 14,
-        vx: -mx * 24 + (Math.random() - 0.5) * 18, vy: -14 - Math.random() * 16,
-        life: 0, max: 0.55, c: 'rgba(220,200,160,.8)', s: 3 + Math.random() * 3,
-      });
-    }
-  } else {
-    player.stamina = Math.min(1, player.stamina + dt * 0.25);
+  // Wish choice swallows number keys first.
+  if (G.wishChoice) {
+    if (k >= '1' && k <= '3') chooseWish(Number(k) - 1);
+    return;
   }
 
-  // Lantern pickups
-  for (const l of lanterns) {
-    if (!l.taken && Math.hypot(l.x - player.x, l.y - player.y) < 46) {
-      l.taken = true; lanternCount++; coins += 3; addPrep('light');
-      sfx.bell();
-      burst(l.x, l.y - 30, ['#ffd66e', '#fff3d6', '#f6a83c'], 22);
-      showToast('Paper lantern found! ' + lanternCount + ' / ' + lanterns.length + '  (+3 coins)');
+  // Menus: 1-4 choose, E / Esc close.
+  if (G.menu) {
+    if (k === 'e' || k === 'escape') { G.menu = null; return; }
+    if (k >= '1' && k <= '4') {
+      const i = Number(k) - 1;
+      if (G.menu === 'board') acceptSideQuest(SIDE_QUESTS[i]);
+      else if (G.menu === 'shop') buyItem(SHOP_ITEMS[i]);
     }
+    return;
   }
 
-  // --- light combat upkeep ---
-  if (swingCooldown > 0) swingCooldown -= dt;
-  if (swingT >= 0 && shot !== 'combat') {
-    swingT += dt / 0.26;
-    if (swingT >= 1) swingT = -1;
+  // Dialogue: E / Space advance, 1 / 2 are the overlay replies.
+  if (G.dialogue) {
+    if (k === 'e' || k === ' ' || k === 'enter') advanceDialogue();
+    else if (k === '1') dialogueChoice(1);
+    else if (k === '2') dialogueChoice(2);
+    return;
   }
-  if (shot !== 'combat') {
-    for (const s of slimes) {
-      if (s.flash > 0) s.flash -= dt;
-      if (s.dead) {
-        s.respawn -= dt;
-        if (s.respawn <= 0) {
-          s.dead = false; s.hp = s.maxHp;
-          s.x = s.homeX; s.y = s.homeY; s.vx = 0; s.vy = 0;
-        }
-        continue;
-      }
-      const dx = player.x - s.x, dy = player.y - s.y;
+
+  if (k === 'm') { G.bigMap = !G.bigMap; sfx.talk(); return; }
+  if (G.bigMap) {
+    if (k === 'escape' || k === 'e') G.bigMap = false;
+    return;
+  }
+  if (k === 'r') {
+    G.rain = !G.rain;
+    toast(G.rain ? '🌧 Rain rolls over the vale.' : '🌤 The rain eases off.');
+    return;
+  }
+  if (k === 'n') {
+    G.dayT = 0.725; // just before sunset
+    toast('🌇 Dusk settles over Lanternvale.');
+    return;
+  }
+  if (k === 'o') {
+    G.overlay = !G.overlay;
+    toast(G.overlay ? 'Presentation overlay on.' : 'Presentation overlay off.');
+    return;
+  }
+  if (k === 'e') {
+    const hit = currentInteraction();
+    if (hit) hit.run();
+    return;
+  }
+  if (k === ' ' || k === 'j') swingSword();
+});
+
+window.addEventListener('keyup', (e) => keys.delete(e.key.toLowerCase()));
+window.addEventListener('blur', () => keys.clear());
+
+canvas.addEventListener('pointerdown', (e) => {
+  initAudio();
+  if (G.mode === 'title') { startGame(); return; }
+  if (G.dialogue || G.menu || G.bigMap || G.wishChoice || G.travel) return;
+  const rect = canvas.getBoundingClientRect();
+  const sx = (e.clientX - rect.left) * (VW / rect.width);
+  const sy = (e.clientY - rect.top) * (VH / rect.height);
+  const wx = cam.x + (sx - VW / 2) / cam.zoom;
+  const wy = cam.y + (sy - VH / 2) / cam.zoom;
+  player.clickTarget = {
+    x: clamp(wx, 50, WORLD.w - 50),
+    y: clamp(wy, 50, WORLD.h - 50),
+  };
+  burst(player.clickTarget.x, player.clickTarget.y, 6, '#ffe9bd', 'spark', 60, 0.5);
+});
+
+// ------------------------------------------------------------------
+// Player movement, stamina, sword
+// ------------------------------------------------------------------
+
+function playerSpeed(running) {
+  if (mounted) return mounted.speed;
+  let speed = running ? 322 : 212;
+  if (G.owned.boots) speed *= 1.15;
+  if (G.teaT > 0) speed *= 1.22;
+  if (G.rainAmt > 0.4) speed *= 0.94;
+  return speed;
+}
+
+function updatePlayer(dt) {
+  player.hurtT = Math.max(0, player.hurtT - dt);
+  player.invulnT = Math.max(0, player.invulnT - dt);
+  player.swingCd = Math.max(0, player.swingCd - dt);
+  if (player.swingT > 0) {
+    player.swingT += dt / 0.32;
+    if (player.swingT >= 1) player.swingT = 0;
+  }
+  if (G.teaT > 0) G.teaT -= dt;
+
+  // Knockback always applies, even mid-dialogue.
+  if (Math.abs(player.kx) > 4 || Math.abs(player.ky) > 4) {
+    moveEntity(player, player.kx * dt, player.ky * dt);
+    const decay = Math.exp(-7 * dt);
+    player.kx *= decay;
+    player.ky *= decay;
+  }
+
+  const locked = G.dialogue || G.menu || G.bigMap || G.wishChoice || G.travel;
+  let mx = 0;
+  let my = 0;
+  if (!locked) {
+    if (keys.has('a') || keys.has('arrowleft')) mx -= 1;
+    if (keys.has('d') || keys.has('arrowright')) mx += 1;
+    if (keys.has('w') || keys.has('arrowup')) my -= 1;
+    if (keys.has('s') || keys.has('arrowdown')) my += 1;
+    if (mx !== 0 || my !== 0) player.clickTarget = null;
+    else if (player.clickTarget) {
+      const dx = player.clickTarget.x - player.x;
+      const dy = player.clickTarget.y - player.y;
       const d = Math.hypot(dx, dy);
-      let mx2 = 0, my2 = 0, speed = 0;
-      if (d < 300 && !vehicle) {
-        // Hop after the courier, but stop at a polite jelly distance —
-        // slimes are a nuisance to pop, never a threat to the route.
-        if (d > 74) { mx2 = dx / d; my2 = dy / d; speed = 96; }
-        s.faceX = dx / (d || 1); s.faceY = dy / (d || 1);
-      } else {
-        s.wait -= dt;
-        const tx = s.tx - s.x, ty = s.ty - s.y, td = Math.hypot(tx, ty);
-        if (td < 10) {
-          if (s.wait <= 0) {
-            const a = Math.random() * Math.PI * 2, r = 60 + Math.random() * 170;
-            s.tx = s.homeX + Math.cos(a) * r;
-            s.ty = s.homeY + Math.sin(a) * r * 0.7;
-            s.wait = 1 + Math.random() * 2.6;
-          }
-        } else { mx2 = tx / td; my2 = ty / td; speed = 44; s.faceX = mx2; s.faceY = my2; }
-      }
-      s.x += (mx2 * speed + s.vx) * dt;
-      s.y += (my2 * speed + s.vy) * dt;
-      s.vx *= Math.pow(0.0018, dt); // knockback decays fast
-      s.vy *= Math.pow(0.0018, dt);
-      s.x = Math.max(420, Math.min(WORLD.w - 40, s.x));
-      s.y = Math.max(60, Math.min(WORLD.h - 40, s.y));
+      if (d < 16) player.clickTarget = null;
+      else { mx = dx / d; my = dy / d; }
     }
   }
-  // Drops bob until collected; coins and lanterns both feed the wallet.
-  for (let i = drops.length - 1; i >= 0; i--) {
-    const dr = drops[i];
-    if (Math.hypot(dr.x - player.x, dr.y - player.y) < 52 && shot !== 'combat') {
-      coins += dr.value;
-      if (dr.kind === 'lantern') lanternCount = Math.min(lanterns.length, lanternCount + 1);
-      sfx.coin();
-      floaters.push({
-        x: player.x, y: player.y - 96,
-        text: '+' + dr.value + ' coins', c: '#ffd66e', life: 0, max: 1.1,
-      });
-      burst(dr.x, dr.y - 18, ['#ffd66e', '#fff3d6'], 12);
-      drops.splice(i, 1);
+
+  // Pulsing marker at the click-to-walk destination.
+  if (player.clickTarget && rng() < dt * 9) {
+    const a = rng() * TAU;
+    spawnParticle({
+      x: player.clickTarget.x + Math.cos(a) * 20,
+      y: player.clickTarget.y + Math.sin(a) * 9,
+      vx: -Math.cos(a) * 26, vy: -Math.sin(a) * 12 - 14,
+      life: 0.55, color: '#ffe9bd', size: 3.6, kind: 'spark',
+    });
+  }
+
+  const wantRun = keys.has('shift') && !mounted;
+  player.running = Boolean(wantRun && (mx || my) && !player.exhausted
+    && player.stamina > 1);
+  const moving = mx !== 0 || my !== 0;
+  player.moving = moving && !locked;
+
+  if (player.moving) {
+    const len = Math.hypot(mx, my) || 1;
+    const speed = playerSpeed(player.running);
+    const beforeX = player.x;
+    const beforeY = player.y;
+    moveEntity(player, (mx / len) * speed * dt, (my / len) * speed * dt);
+    if (player.x === beforeX && player.y === beforeY && player.clickTarget) {
+      // Click-to-walk ran head-on into an obstacle (the fountain, a
+      // wall corner): sidestep around it instead of grinding. Try
+      // both perpendiculars; whichever moves wins, and the next
+      // frames re-aim at the destination. Only give up if boxed in.
+      const px = -my / len;
+      const py = mx / len;
+      const slid = moveEntity(player, px * speed * dt, py * speed * dt)
+        || moveEntity(player, -px * speed * dt, -py * speed * dt);
+      if (!slid) player.clickTarget = null;
     }
+    if (mx !== 0) player.face = mx > 0 ? 1 : -1;
+    player.phase += dt * (player.running || mounted ? 13 : 9.5);
+    if (mounted) { mounted.x = player.x; mounted.y = player.y + 16; }
+    // Footstep dust / rain splashes.
+    if (rng() < dt * 7) {
+      spawnParticle({
+        x: player.x + (rng() - 0.5) * 18, y: player.y + 16,
+        vx: (rng() - 0.5) * 22, vy: -8 - rng() * 16,
+        life: 0.45, size: 3.4,
+        kind: G.rainAmt > 0.4 ? 'splash' : 'smoke',
+        color: G.rainAmt > 0.4 ? '#9fd4e8' : 'rgba(232,217,184,.8)',
+      });
+    }
+  }
+
+  // Stamina: running drains, riding sips, resting refills. Hitting
+  // zero exhausts the courier until a fifth of the bar is back.
+  if (player.running) {
+    player.stamina -= 21 * dt;
+    if (player.stamina <= 0) {
+      player.stamina = 0;
+      player.exhausted = true;
+      toast('💨 Winded — ease off a moment.');
+    }
+  } else if (mounted && player.moving) {
+    player.stamina -= 2.2 * dt;
+  } else {
+    player.stamina += (player.moving ? 9 : 16) * dt;
+  }
+  player.stamina = clamp(player.stamina, 0, 100);
+  if (player.exhausted && player.stamina > 22) player.exhausted = false;
+}
+
+function swingSword() {
+  if (G.mode !== 'game' || G.dialogue || G.menu || G.bigMap || G.travel) return;
+  if (player.swingCd > 0 || mounted) return;
+  player.swingCd = 0.42;
+  player.swingT = 0.001;
+  sfx.swing();
+  const facing = player.face > 0 ? 0 : Math.PI;
+  for (const m of monsters) {
+    if (m.dead) continue;
+    const d = dist(player.x, player.y, m.x, m.y);
+    if (d > 102) continue;
+    const ang = Math.atan2(m.y - player.y, m.x - player.x);
+    if (d > 46 && Math.abs(angleDiff(ang, facing)) > 1.25) continue;
+    hitMonster(m, ang);
+  }
+}
+
+function hitMonster(m, ang) {
+  m.hp -= 1;
+  m.flash = 0.22;
+  m.kx += Math.cos(ang) * 330;
+  m.ky += Math.sin(ang) * 330;
+  sfx.hit();
+  burst(m.x, m.y - 18, 8, '#ffe9bd', 'spark', 150, 0.5);
+  if (m.hp > 0) {
+    floater(m.x, m.y - 52, `${m.hp} ♥`, '#ffb35c');
+    return;
+  }
+  m.dead = true;
+  m.respawnT = 18;
+  sfx.pop();
+  const colors = {
+    'slime-teal': '#57b6cf', 'slime-amber': '#f6a83c',
+    'slime-violet': '#c99ae0', mushroom: '#e2574c', bat: '#8a7ab8',
+  };
+  burst(m.x, m.y - 16, 30, colors[m.kind] || '#ffd66e', 'spark', 190, 0.9);
+  burst(m.x, m.y - 16, 10, '#ffd66e', 'coin', 150, 0.9);
+  const coins = 4 + Math.floor(rng() * 6);
+  G.coins += coins;
+  sfx.coin();
+  floater(m.x, m.y - 58, `+${coins} coins`);
+  if (rng() < 0.26) {
+    G.lanternCount++;
+    G.lanternsCollected++;
+    floater(m.x, m.y - 84, '+1 lantern 🏮', '#ffb35c');
+    checkLanternMilestones();
+  }
+}
+
+// ------------------------------------------------------------------
+// NPCs: wander near home, gather at dusk, slow in rain, face talkers
+// ------------------------------------------------------------------
+
+const MARKET_FOLK = new Set(['mabel', 'pell', 'marco', 'wren']);
+
+function updateNpcs(dt, nightAmt) {
+  for (const n of npcs) {
+    if (n.talking) { n.moving = false; continue; }
+    const evening = nightAmt > 0.35 || G.festival;
+    // At dusk the market folk drift to the plaza; everyone else
+    // heads home. Rain slows everybody down.
+    let anchorX = n.homeX;
+    let anchorY = n.homeY;
+    let radius = n.r;
+    if (evening && MARKET_FOLK.has(n.id)) {
+      anchorX = 1700 + (n.homeX - 1700) * 0.32;
+      anchorY = 1290 + (n.homeY - 1250) * 0.32;
+      radius = 130;
+    } else if (evening) {
+      radius = Math.min(46, n.r);
+    }
+    n.waitT -= dt;
+    const d = dist(n.x, n.y, n.tx, n.ty);
+    if (d < 12 || n.waitT < -6) {
+      n.moving = false;
+      if (n.waitT <= 0) {
+        const a = rng() * TAU;
+        const rr = Math.sqrt(rng()) * radius;
+        n.tx = anchorX + Math.cos(a) * rr;
+        n.ty = anchorY + Math.sin(a) * rr * 0.78;
+        n.waitT = 1.6 + rng() * 3.4;
+      }
+      continue;
+    }
+    if (n.waitT > 0 && d < 60) { n.moving = false; continue; }
+    const speed = (evening ? 44 : 56) * (G.rainAmt > 0.4 ? 0.62 : 1);
+    const dx = (n.tx - n.x) / d;
+    const dy = (n.ty - n.y) / d;
+    const moved = moveEntity(n, dx * speed * dt, dy * speed * dt);
+    n.moving = moved;
+    if (!moved) n.waitT = 0; // pick a new spot next tick
+    if (Math.abs(dx) > 0.18) n.face = dx > 0 ? 1 : -1;
+    if (moved) n.phase += dt * 8;
+  }
+}
+
+// ------------------------------------------------------------------
+// Monsters: patrol, hop-chase, contact bump, respawn at home
+// ------------------------------------------------------------------
+
+function updateMonsters(dt) {
+  for (const m of monsters) {
+    m.flash = Math.max(0, m.flash - dt);
+    if (m.dead) {
+      m.respawnT -= dt;
+      if (m.respawnT <= 0) {
+        m.dead = false;
+        m.hp = m.maxHp;
+        m.x = m.homeX;
+        m.y = m.homeY;
+        burst(m.x, m.y - 16, 12, '#c99ae0', 'spark', 90, 0.7);
+      }
+      continue;
+    }
+    // Knockback from sword hits.
+    if (Math.abs(m.kx) > 4 || Math.abs(m.ky) > 4) {
+      moveEntity(m, m.kx * dt, m.ky * dt);
+      const decay = Math.exp(-6 * dt);
+      m.kx *= decay;
+      m.ky *= decay;
+    }
+    m.phase += dt * (m.kind === 'bat' ? 11 : 6.5);
+    const toPlayer = dist(m.x, m.y, player.x, player.y);
+    const aggro = G.mode === 'game' && toPlayer < 265 && !G.travel;
+    let tx;
+    let ty;
+    let speed;
+    if (aggro) {
+      tx = player.x;
+      ty = player.y;
+      speed = m.speed * 1.28;
+    } else {
+      m.waitT -= dt;
+      if (dist(m.x, m.y, m.tx, m.ty) < 14 && m.waitT <= 0) {
+        const a = rng() * TAU;
+        m.tx = m.homeX + Math.cos(a) * 130 * rng();
+        m.ty = m.homeY + Math.sin(a) * 100 * rng();
+        m.waitT = 1 + rng() * 2.6;
+      }
+      tx = m.tx;
+      ty = m.ty;
+      speed = m.speed * 0.42;
+    }
+    const d = dist(m.x, m.y, tx, ty);
+    if (d > 8) {
+      // Hop-gait: slimes and mushrooms move in pulses, bats glide.
+      const hop = m.kind === 'bat'
+        ? 1
+        : 0.25 + Math.max(0, Math.sin(m.phase)) * 1.15;
+      const dx = (tx - m.x) / d;
+      const dy = (ty - m.y) / d;
+      moveEntity(m, dx * speed * hop * dt, dy * speed * hop * dt);
+      if (Math.abs(dx) > 0.15) m.face = dx > 0 ? 1 : -1;
+    }
+    // Contact: no death, no health bar — a bump costs stamina and
+    // knocks the courier back, with a breath of invulnerability.
+    if (G.mode === 'game' && toPlayer < 44 && player.invulnT <= 0 && !G.travel) {
+      player.invulnT = 1.05;
+      player.hurtT = 0.45;
+      const ang = Math.atan2(player.y - m.y, player.x - m.x);
+      player.kx += Math.cos(ang) * 360;
+      player.ky += Math.sin(ang) * 360;
+      player.stamina = clamp(player.stamina - 14, 0, 100);
+      player.clickTarget = null;
+      sfx.hit();
+      floater(player.x, player.y - 56, 'bumped! -stamina', '#e2574c');
+      burst(player.x, player.y - 24, 10, '#e2574c', 'spark', 140, 0.55);
+    }
+  }
+}
+
+// ------------------------------------------------------------------
+// Lanterns: drift toward the courier, then pop into the satchel
+// ------------------------------------------------------------------
+
+function checkLanternMilestones() {
+  const n = G.lanternsCollected;
+  if (n === 5 || n === 10 || n === 15 || n === 20) {
+    toast(`🏮 ${n} paper lanterns gathered!`);
+    sfx.bell();
+  }
+  if (n > 0 && n % 5 === 0) feedPrep('sky', 1, `${n} lanterns`);
+}
+
+function updateLanterns(dt) {
+  for (const l of lanterns) {
+    if (l.taken) continue;
+    l.phase += dt * 2.2;
+    if (G.mode !== 'game') continue;
+    const d = dist(player.x, player.y, l.x, l.y);
+    if (d < 118) {
+      // Magnet drift: the lantern leans in, faster as it nears.
+      const pull = (1 - d / 118) * 300 + 40;
+      l.x += ((player.x - l.x) / (d || 1)) * pull * dt;
+      l.y += ((player.y - l.y) / (d || 1)) * pull * dt;
+      l.magnet = 1;
+    }
+    if (d < 40) {
+      l.taken = true;
+      G.lanternCount++;
+      G.lanternsCollected++;
+      sfx.pickup();
+      floater(player.x, player.y - 56, '+1 lantern 🏮', '#ffb35c');
+      burst(l.x, l.y - 14, 14, '#ffb35c', 'spark', 110, 0.8);
+      checkLanternMilestones();
+    }
+  }
+}
+
+// ------------------------------------------------------------------
+// Day cycle, weather, ambient particles, festival fireworks
+// ------------------------------------------------------------------
+
+function dayAmounts() {
+  // Sun elevation: -1 at midnight, +1 at noon.
+  const elev = Math.sin((G.dayT - 0.25) * TAU);
+  const night = clamp(-elev * 1.7, 0, 1);
+  const dusk = clamp(1 - Math.abs(elev) / 0.38, 0, 1)
+    * (G.dayT > 0.5 ? 1 : 0.55);
+  return { night, dusk: dusk * (1 - night * 0.55) };
+}
+
+function updateWorld(dt) {
+  // A full day lasts about six minutes; the festival pins the night.
+  if (G.festival) {
+    const target = 0.97;
+    let diff = target - G.dayT;
+    if (diff < -0.5) diff += 1;
+    G.dayT = (G.dayT + clamp(diff, -dt * 0.02, dt * 0.02) + 1) % 1;
+  } else {
+    G.dayT = (G.dayT + dt / 360) % 1;
+  }
+  G.rainAmt += clamp((G.rain ? 1 : 0) - G.rainAmt, -dt * 0.55, dt * 0.55);
+  if (G.festivalCardT > 0) G.festivalCardT -= dt;
+
+  const { night } = dayAmounts();
+  const zone = zoneAt(player.x, player.y);
+  if (G.mode === 'game' && zone.id !== G.zoneId) {
+    G.zoneId = zone.id;
+    showBanner(zone);
+  }
+
+  // Ambient drift for the current region, spawned around the camera.
+  G.ambientT -= dt;
+  if (G.ambientT <= 0) {
+    G.ambientT = 0.14;
+    const kind = night > 0.45 && zone.id === 'grove' ? 'firefly' : zone.particle;
+    const colors = {
+      petal: '#f2b8c6', spray: '#bfe6f2', pollen: '#f6e3a1',
+      firefly: '#c8f27a', leaf: '#9ac47a',
+    };
+    spawnParticle({
+      x: cam.x + (rng() - 0.5) * 1500,
+      y: cam.y + (rng() - 0.5) * 860,
+      vx: kind === 'firefly' ? (rng() - 0.5) * 30 : 14 + rng() * 26,
+      vy: kind === 'firefly' ? (rng() - 0.5) * 22 : 10 + rng() * 20,
+      life: 2.6 + rng() * 2.2,
+      color: colors[kind] || '#ffe9bd',
+      size: kind === 'firefly' ? 3.6 : 4.4,
+      kind,
+    });
+    if (night > 0.5 && rng() < 0.5) {
+      // Fireflies belong to the grove, but a few stray everywhere.
+      spawnParticle({
+        x: cam.x + (rng() - 0.5) * 1300,
+        y: cam.y + (rng() - 0.5) * 760,
+        vx: (rng() - 0.5) * 34, vy: (rng() - 0.5) * 26,
+        life: 2.4 + rng() * 2, color: '#c8f27a', size: 3.4, kind: 'firefly',
+      });
+    }
+  }
+
+  // Rain splashes on the ground around the camera.
+  if (G.rainAmt > 0.25 && rng() < G.rainAmt * 0.9) {
+    spawnParticle({
+      x: cam.x + (rng() - 0.5) * 1500,
+      y: cam.y + (rng() - 0.5) * 860,
+      vx: 0, vy: 6, life: 0.5, color: '#9fd4e8', size: 4, kind: 'splash',
+    });
+  }
+
+  // Festival night keeps launching fireworks over the market.
+  if (G.festival) {
+    G.fireworkT -= dt;
+    if (G.fireworkT <= 0) {
+      G.fireworkT = 1.5 + rng() * 1.8;
+      launchFirework(
+        placeById.market.x + (rng() - 0.5) * 900,
+        placeById.market.y - 300 - rng() * 260,
+      );
+    }
+  }
+}
+
+function updateParticles(dt) {
+  for (let i = particles.length - 1; i >= 0; i--) {
+    const p = particles[i];
+    p.t += dt;
+    if (p.t >= p.life) { particles.splice(i, 1); continue; }
+    p.vy += (p.grav || 0) * dt;
+    if (p.kind === 'petal' || p.kind === 'leaf') {
+      p.x += Math.sin(G.time * 2.4 + p.y * 0.02) * 26 * dt;
+    }
+    if (p.kind === 'firefly') {
+      p.vx += Math.sin(G.time * 1.7 + p.x * 0.01) * 14 * dt;
+      p.vy += Math.cos(G.time * 1.3 + p.y * 0.01) * 12 * dt;
+    }
+    p.x += p.vx * dt;
+    p.y += p.vy * dt;
   }
   for (let i = floaters.length - 1; i >= 0; i--) {
     const f = floaters[i];
-    if (shot !== 'combat') f.life += dt;
-    if (f.life > f.max) floaters.splice(i, 1);
-  }
-
-  for (let i = particles.length - 1; i >= 0; i--) {
-    const p = particles[i];
-    p.life += dt;
-    p.x += p.vx * dt; p.y += p.vy * dt; p.vy += 190 * dt;
-    if (p.life > p.max) particles.splice(i, 1);
+    f.t += dt;
+    f.y -= 42 * dt;
+    if (f.t > 1.7) floaters.splice(i, 1);
   }
 }
 
-// ---------- drawing ----------
-function nightAmount() {
-  // 0 at midday, 1 deep night; smooth dusk around dayT 0.72-0.86
-  const t = dayT;
-  if (t < 0.62) return 0;
-  if (t < 0.8) return (t - 0.62) / 0.18;
-  if (t < 0.95) return 1;
-  return 1 - (t - 0.95) / 0.05;
-}
+// ------------------------------------------------------------------
+// Route guide: dotted path from courier to objective, following the
+// road network. ROADS polylines become a graph (shared endpoints are
+// junctions); Dijkstra over ~35 nodes is trivially cheap and runs a
+// couple of times a second as the courier moves. Short hops and
+// off-road objectives fall back to a straight dotted line.
+// ------------------------------------------------------------------
 
-// A vertical pillar of light over a place, drawn in screen space after the
-// day/night tint so it stays readable at dusk. The quest target gets the
-// tall golden column; every other landmark keeps a faint one, so at least
-// one vertical anchor sells the scale of the vale in any frame.
-function drawBeacon(sx, sy, strong) {
-  const h = strong ? 980 : 380;
-  const w = strong ? 38 : 15;
-  const pulse = 0.85 + Math.sin(time * 2.6 + sx * 0.01) * 0.15;
-  const grad = g.createLinearGradient(0, sy - h, 0, sy);
-  const a = (strong ? 0.62 : 0.18) * pulse;
-  grad.addColorStop(0, 'rgba(255,214,110,0)');
-  grad.addColorStop(0.45, `rgba(255,214,110,${a * 0.7})`);
-  grad.addColorStop(1, `rgba(255,226,150,${a})`);
-  g.fillStyle = grad;
-  g.beginPath();
-  g.moveTo(sx - w, sy);
-  g.lineTo(sx - w * 0.32, sy - h);
-  g.lineTo(sx + w * 0.32, sy - h);
-  g.lineTo(sx + w, sy);
-  g.closePath(); g.fill();
-  // bright core
-  const core = g.createLinearGradient(0, sy - h, 0, sy);
-  core.addColorStop(0, 'rgba(255,246,210,0)');
-  core.addColorStop(1, `rgba(255,246,210,${a * 0.9})`);
-  g.fillStyle = core;
-  g.fillRect(sx - (strong ? 5 : 2.6), sy - h, strong ? 10 : 5.2, h);
-  // rising sparkles inside the column
-  g.fillStyle = 'rgba(255,240,190,.95)';
-  const n = strong ? 16 : 6;
-  for (let i = 0; i < n; i++) {
-    const ph = (time * 0.24 + i / n + (sx % 13) / 13) % 1;
-    const px = sx + Math.sin(ph * 11 + i * 2.1) * w * 0.55 * (1 - ph * 0.6);
-    g.globalAlpha = (1 - ph) * (strong ? 0.95 : 0.6);
-    g.beginPath(); g.arc(px, sy - ph * h * 0.92, strong ? 3.4 : 2.2, 0, 7); g.fill();
-  }
-  g.globalAlpha = 1;
-  // ground ring
-  g.strokeStyle = `rgba(255,214,110,${strong ? 0.7 : 0.4})`;
-  g.lineWidth = strong ? 3.6 : 2.4;
-  const rr = (strong ? 46 : 34) * (1 + Math.sin(time * 3) * 0.08);
-  g.beginPath(); g.ellipse(sx, sy, rr, rr * 0.42, 0, 0, 7); g.stroke();
-}
-
-function drawBeacons(cam) {
-  if (!started) return;
-  const target = questTarget();
-  // Faint pillars only over true landmarks, so the skyline stays clean.
-  const landmarks = new Set(['lighthouse', 'windmill', 'chapel', 'mine', 'grove', 'harbor', 'farm']);
-  for (const p of PLACES) {
-    if (!landmarks.has(p.id)) continue;
-    const sx = (p.x - cam.x) * ZOOM, sy = (p.y - cam.y) * ZOOM;
-    if (sx < -80 || sx > VW + 80 || sy < -60 || sy > VH + 160) continue;
-    if (target && p.id === target.id) continue; // strong one drawn last
-    drawBeacon(sx, sy, false);
-  }
-  if (target) {
-    const sx = (target.x - cam.x) * ZOOM, sy = (target.y - cam.y) * ZOOM;
-    if (sx > -90 && sx < VW + 90 && sy > -80 && sy < VH + 180) {
-      drawBeacon(sx, sy, true);
-    } else {
-      // Off-screen objective: edge arrow with distance, so the goal is
-      // never lost even when its pillar is beyond the horizon.
-      const dx = target.x - player.x, dy = target.y - player.y;
-      const dist = Math.round(Math.hypot(dx, dy) / 10);
-      const ang = Math.atan2(dy, dx);
-      const ex = Math.max(56, Math.min(VW - 56, VW / 2 + Math.cos(ang) * (VW / 2 - 70)));
-      const ey = Math.max(215, Math.min(VH - 170, VH / 2 + Math.sin(ang) * (VH / 2 - 110)));
-      g.save();
-      g.translate(ex, ey); g.rotate(ang);
-      g.fillStyle = '#ffd66e';
-      g.beginPath();
-      g.moveTo(22, 0); g.lineTo(-12, -14); g.lineTo(-5, 0); g.lineTo(-12, 14);
-      g.closePath(); g.fill();
-      g.strokeStyle = '#8a5a1e'; g.lineWidth = 2.6; g.stroke();
-      g.restore();
-      g.font = '700 12.5px "Lantern Sans","Trebuchet MS","Segoe UI",Verdana,sans-serif'; g.textAlign = 'center';
-      const labelText = target.name + ' · ' + dist + ' m';
-      const tw = g.measureText(labelText).width + 24;
-      panel(ex - tw / 2, ey + 20, tw, 30, 0.85);
-      g.fillStyle = '#ffe9bd';
-      g.fillText(labelText, ex, ey + 41);
-    }
-  }
-}
-
-function drawAmbient(cam, night) {
-  for (const p of ambient) {
-    const sx = (p.x - cam.x) * ZOOM, sy = (p.y - cam.y) * ZOOM;
-    const fade = Math.min(1, p.life / 1.2, (p.max - p.life) / 1.2);
-    if (p.kind === 'petal') {
-      g.save();
-      g.translate(sx, sy); g.rotate(time * 1.8 + p.seed);
-      g.fillStyle = `rgba(246,183,199,${0.9 * fade})`;
-      g.beginPath(); g.ellipse(0, 0, p.s, p.s * 0.55, 0, 0, 7); g.fill();
-      g.restore();
-    } else if (p.kind === 'firefly') {
-      const tw = 0.3 + 0.7 * Math.abs(Math.sin(time * 2.6 + p.seed * 3));
-      const glow = g.createRadialGradient(sx, sy, 0, sx, sy, 15);
-      glow.addColorStop(0, `rgba(255,238,150,${(0.35 + night * 0.6) * tw * fade})`);
-      glow.addColorStop(1, 'rgba(255,238,150,0)');
-      g.fillStyle = glow;
-      g.beginPath(); g.arc(sx, sy, 15, 0, 7); g.fill();
-      g.fillStyle = `rgba(255,244,180,${tw * fade})`;
-      g.beginPath(); g.arc(sx, sy, 2.4, 0, 7); g.fill();
-    } else if (p.kind === 'spray') {
-      g.fillStyle = `rgba(220,245,252,${0.75 * fade})`;
-      g.beginPath(); g.arc(sx, sy, p.s * 0.8, 0, 7); g.fill();
-    } else { // pollen
-      g.fillStyle = `rgba(255,224,130,${0.8 * fade})`;
-      g.beginPath(); g.arc(sx, sy, p.s * 0.75, 0, 7); g.fill();
-    }
-  }
-}
-
-let lastCam = { x: 0, y: 0 };
-function drawWorld() {
-  const cam = camera();
-  lastCam = cam;
-  const night = nightAmount();
-  // Screen-space context so world labels can dodge the HUD (v4). On the
-  // title screen every world label hides behind the lettering.
-  const view = {
-    camX: cam.x, camY: cam.y, zoom: ZOOM, hide: !started,
-    banner: !!(banner && started && !showMap),
-    dialogue: !!(dialogue && time < dialogue.until),
+const roadGraph = (() => {
+  const nodes = new Map(); // "x,y" -> { x, y, edges: [{to, w}] }
+  const nodeFor = (x, y) => {
+    const key = `${x},${y}`;
+    if (!nodes.has(key)) nodes.set(key, { x, y, edges: [] });
+    return nodes.get(key);
   };
-  g.drawImage(terrain, cam.x * 0.5, cam.y * 0.5, VIEW_W * 0.5, VIEW_H * 0.5, 0, 0, VW, VH);
-
-  g.save();
-  g.scale(ZOOM, ZOOM);
-  g.translate(-cam.x, -cam.y);
-
-  // Route guide (v4): a bold golden dashed route from courier to quest
-  // target — dark underlay so it reads over pale roads, bright dashes on
-  // top, and chevrons marching along it so direction is unmistakable in
-  // a single screenshot frame.
-  const target = questTarget();
-  if (target && started) {
-    const p0 = { x: player.x, y: player.y - 6 };
-    const p1 = { x: (player.x + target.x) / 2, y: (player.y + target.y) / 2 - 90 };
-    const p2 = { x: target.x, y: target.y - 10 };
-    const routePath = () => {
-      g.beginPath();
-      g.moveTo(p0.x, p0.y);
-      g.quadraticCurveTo(p1.x, p1.y, p2.x, p2.y);
-    };
-    g.lineCap = 'round';
-    g.strokeStyle = 'rgba(74,44,10,.72)';
-    g.lineWidth = 11; g.setLineDash([2, 26]); g.lineDashOffset = -time * 52;
-    routePath(); g.stroke();
-    g.strokeStyle = '#ffd66e';
-    g.lineWidth = 6.5;
-    routePath(); g.stroke();
-    g.setLineDash([]);
-    // chevrons along the curve, pointing at the target
-    const routeLen = Math.hypot(p2.x - p0.x, p2.y - p0.y);
-    const chevrons = Math.max(1, Math.floor(routeLen / 150));
-    for (let i = 1; i <= chevrons; i++) {
-      const t = (i / (chevrons + 1) + (time * 0.045) % (1 / (chevrons + 1))) % 1;
-      const qx = (1 - t) * (1 - t) * p0.x + 2 * (1 - t) * t * p1.x + t * t * p2.x;
-      const qy = (1 - t) * (1 - t) * p0.y + 2 * (1 - t) * t * p1.y + t * t * p2.y;
-      const tx = 2 * (1 - t) * (p1.x - p0.x) + 2 * t * (p2.x - p1.x);
-      const ty = 2 * (1 - t) * (p1.y - p0.y) + 2 * t * (p2.y - p1.y);
-      const ang = Math.atan2(ty, tx);
-      g.save();
-      g.translate(qx, qy); g.rotate(ang);
-      g.fillStyle = '#ffd66e';
-      g.strokeStyle = 'rgba(74,44,10,.85)'; g.lineWidth = 2.6;
-      g.beginPath();
-      g.moveTo(17, 0); g.lineTo(-9, -12); g.lineTo(-3, 0); g.lineTo(-9, 12);
-      g.closePath(); g.fill(); g.stroke();
-      g.restore();
-    }
-    // pulsing beacon over the target
-    const pulse = 1 + Math.sin(time * 4) * 0.16;
-    g.fillStyle = 'rgba(255,214,110,.30)';
-    g.beginPath(); g.ellipse(target.x, target.y, 74 * pulse, 40 * pulse, 0, 0, 7); g.fill();
-    g.fillStyle = '#ffd66e';
-    g.beginPath();
-    g.moveTo(target.x, target.y - 118 + Math.sin(time * 3.2) * 7);
-    g.lineTo(target.x - 15, target.y - 148 + Math.sin(time * 3.2) * 7);
-    g.lineTo(target.x + 15, target.y - 148 + Math.sin(time * 3.2) * 7);
-    g.closePath(); g.fill();
-    g.strokeStyle = '#8a5a1e'; g.lineWidth = 2.4; g.stroke();
-    label(g, target.name, target.x, target.y - 168 + Math.sin(time * 3.2) * 7, view);
-  }
-
-  if (started) drawP0World(g, { time, prepDone: prepDone(), shortcuts, view,
-    sideTargets: sideTargets().map((t) => ({ x: t.x, y: t.y, name: t.quest.title })) }, label);
-  for (const b of boats) drawBoat(g, b, time);
-
-  // Y-sorted drawables
-  const drawables = [];
-  // Harbor dressing groups join the y-sort with everything else.
-  drawables.push({ y: 1560, fn: () => drawHarborProps(g, time, 'pier') });
-  drawables.push({ y: 1670, fn: () => drawHarborProps(g, time, 'shore') });
-  drawables.push({ y: 1910, fn: () => drawHarborProps(g, time, 'dock') });
-  for (const t of TREES) {
-    if (t.x > cam.x - 140 && t.x < cam.x + VIEW_W + 140 && t.y > cam.y - 160 && t.y < cam.y + VIEW_H + 140) {
-      drawables.push({ y: t.y, fn: () => drawTree(g, t, time) });
+  for (const road of ROADS) {
+    for (let i = 0; i < road.length - 1; i++) {
+      const a = nodeFor(road[i][0], road[i][1]);
+      const b = nodeFor(road[i + 1][0], road[i + 1][1]);
+      const w = dist(a.x, a.y, b.x, b.y);
+      a.edges.push({ to: b, w });
+      b.edges.push({ to: a, w });
     }
   }
-  drawables.push({ y: 2160, fn: () => drawGiantTree(g, 1360, 2160, time) });
-  for (const b of BUILDINGS) drawables.push({ y: b.y + b.h / 2, fn: () => drawBuilding(g, b, time, night, { ...view, hide: true }) });
-  for (const s of STALLS) drawables.push({ y: s.y + 34, fn: () => drawStall(g, s, time) });
-  // Scene dressing (v11): lamps, fences, flower beds, bunting, dock
-  // posts, signposts — y-sorted and culled like the trees.
-  for (const d of DECOR) {
-    const dy = d.kind === 'fence' || d.kind === 'bunting' ? Math.max(d.y, d.y2) : d.y;
-    if (d.x > cam.x - 480 && d.x < cam.x + VIEW_W + 480 && dy > cam.y - 220 && dy < cam.y + VIEW_H + 220) {
-      drawables.push({ y: dy, fn: () => drawDecorItem(g, d, time, night) });
+  return [...nodes.values()];
+})();
+
+function nearestRoadNode(x, y) {
+  let best = null;
+  let bestD = Infinity;
+  for (const n of roadGraph) {
+    const d = dist(x, y, n.x, n.y);
+    if (d < bestD) { bestD = d; best = n; }
+  }
+  return best;
+}
+
+function roadPath(fromX, fromY, toX, toY) {
+  const start = nearestRoadNode(fromX, fromY);
+  const goal = nearestRoadNode(toX, toY);
+  if (!start || !goal) return null;
+  if (start === goal) return [start];
+  const distTo = new Map([[start, 0]]);
+  const prev = new Map();
+  const open = new Set([start]);
+  while (open.size) {
+    let node = null;
+    let nodeD = Infinity;
+    for (const n of open) {
+      const d = distTo.get(n);
+      if (d < nodeD) { nodeD = d; node = n; }
     }
-  }
-  drawables.push({ y: 1290, fn: () => drawFountain(g, 1700, 1250, time) });
-  drawables.push({ y: placeById.lighthouse.y + 30, fn: () => drawLighthouse(g, placeById.lighthouse.x, placeById.lighthouse.y, time, night, { ...view, hide: true }) });
-  drawables.push({ y: placeById.windmill.y + 10, fn: () => drawWindmill(g, placeById.windmill.x, placeById.windmill.y, time, { ...view, hide: true }) });
-  drawables.push({ y: placeById.mine.y + 60, fn: () => drawMine(g, placeById.mine.x, placeById.mine.y, time, { ...view, hide: true }) });
-  for (const v of vehicles) {
-    if (v !== vehicle) drawables.push({ y: v.y + 16, fn: () => drawVehicle(g, v, time) });
-  }
-  for (const n of npcs) {
-    drawables.push({
-      y: n.y + 14,
-      fn: () => drawPerson(g, n, time, {
-        name: Math.hypot(n.x - player.x, n.y - player.y) < 330 ? n.name : null,
-        view, sprite: 'villager',
-      }),
-    });
-  }
-  // Collectible lanterns float and glow
-  for (const l of lanterns) {
-    if (l.taken) continue;
-    drawables.push({
-      y: l.y + 10,
-      fn: () => {
-        const bobY = Math.sin(time * 2.2 + l.x * 0.02) * 6;
-        if (drawLanternSprite(g, l.x, l.y - 34 + bobY, 48)) return;
-        const glow = g.createRadialGradient(l.x, l.y - 34 + bobY, 2, l.x, l.y - 34 + bobY, 52);
-        glow.addColorStop(0, 'rgba(255,214,110,.85)');
-        glow.addColorStop(1, 'rgba(255,214,110,0)');
-        g.fillStyle = glow;
-        g.beginPath(); g.arc(l.x, l.y - 34 + bobY, 52, 0, 7); g.fill();
-        g.fillStyle = '#f6a83c';
-        g.beginPath(); g.ellipse(l.x, l.y - 34 + bobY, 15, 19, 0, 0, 7); g.fill();
-        g.strokeStyle = '#b5542f'; g.lineWidth = 2.2;
-        for (const dx of [-8, 0, 8]) {
-          g.beginPath();
-          g.moveTo(l.x + dx, l.y - 52 + bobY);
-          g.quadraticCurveTo(l.x + dx * 1.7, l.y - 34 + bobY, l.x + dx, l.y - 16 + bobY);
-          g.stroke();
-        }
-        g.fillStyle = '#8a5a1e'; g.fillRect(l.x - 7, l.y - 56 + bobY, 14, 6);
-      },
-    });
-  }
-  // Wild slimes (grove + mine scree) and their drops
-  for (const s of slimes) {
-    if (s.dead) continue;
-    if (s.x < cam.x - 120 || s.x > cam.x + VIEW_W + 120 || s.y < cam.y - 140 || s.y > cam.y + VIEW_H + 120) continue;
-    drawables.push({ y: s.y + 15, fn: () => drawSlime(g, s, time) });
-  }
-  for (const dr of drops) {
-    drawables.push({
-      y: dr.y + 8,
-      fn: () => {
-        const bobY = Math.sin(time * 3 + dr.phase) * 5;
-        const glow = g.createRadialGradient(dr.x, dr.y - 16 + bobY, 2, dr.x, dr.y - 16 + bobY, 40);
-        glow.addColorStop(0, 'rgba(255,214,110,.8)');
-        glow.addColorStop(1, 'rgba(255,214,110,0)');
-        g.fillStyle = glow;
-        g.beginPath(); g.arc(dr.x, dr.y - 16 + bobY, 40, 0, 7); g.fill();
-        if (dr.kind === 'coin') {
-          g.fillStyle = '#f6c453';
-          g.beginPath(); g.arc(dr.x, dr.y - 16 + bobY, 13, 0, 7); g.fill();
-          g.strokeStyle = '#b57f1e'; g.lineWidth = 3; g.stroke();
-          g.fillStyle = '#b57f1e';
-          g.font = '600 15px "Lantern Serif",Georgia,"Times New Roman",serif'; g.textAlign = 'center';
-          g.fillText('◉', dr.x, dr.y - 10 + bobY);
-        } else if (drawLanternSprite(g, dr.x, dr.y - 18 + bobY, 38)) {
-          // spr-lantern drop, glow included
-        } else {
-          g.fillStyle = '#f6a83c';
-          g.beginPath(); g.ellipse(dr.x, dr.y - 18 + bobY, 12, 15, 0, 0, 7); g.fill();
-          g.strokeStyle = '#b5542f'; g.lineWidth = 2;
-          g.beginPath(); g.moveTo(dr.x, dr.y - 33 + bobY); g.lineTo(dr.x, dr.y - 3 + bobY); g.stroke();
-          g.fillStyle = '#8a5a1e'; g.fillRect(dr.x - 6, dr.y - 37 + bobY, 12, 5);
-        }
-      },
-    });
-  }
-  // Player (+ mounted vehicle under them)
-  drawables.push({
-    y: player.y + 16,
-    fn: () => {
-      // Hero pop: warm lantern halo + ground ring, never camouflaged.
-      const haloR = owned.charm ? 150 : 96;
-      const halo = g.createRadialGradient(player.x, player.y - 26, 4, player.x, player.y - 26, haloR);
-      halo.addColorStop(0, `rgba(255,214,110,${0.34 + night * 0.3})`);
-      halo.addColorStop(1, 'rgba(255,214,110,0)');
-      g.fillStyle = halo;
-      g.beginPath(); g.arc(player.x, player.y - 26, haloR, 0, 7); g.fill();
-      // Player marker (v4): double gold ring at the feet, a chevron on
-      // the facing edge, and a bobbing diamond overhead — the courier
-      // can never be mistaken for an NPC, even at thumbnail size.
-      const ringR = 27 + Math.sin(time * 3.4) * 2.6;
-      g.strokeStyle = 'rgba(74,44,10,.65)'; g.lineWidth = 6.4;
-      g.beginPath(); g.ellipse(player.x, player.y + 15, ringR, ringR * 0.42, 0, 0, 7); g.stroke();
-      g.strokeStyle = '#ffd66e'; g.lineWidth = 3.8;
-      g.beginPath(); g.ellipse(player.x, player.y + 15, ringR, ringR * 0.42, 0, 0, 7); g.stroke();
-      g.strokeStyle = 'rgba(255,246,224,.95)'; g.lineWidth = 2.2;
-      g.beginPath(); g.ellipse(player.x, player.y + 15, ringR * 0.72, ringR * 0.3, 0, 0, 7); g.stroke();
-      const faceAng = Math.atan2(player.faceY, player.faceX);
-      const chx = player.x + Math.cos(faceAng) * (ringR + 9);
-      const chy = player.y + 15 + Math.sin(faceAng) * (ringR * 0.42 + 6);
-      g.save();
-      g.translate(chx, chy); g.rotate(faceAng);
-      g.fillStyle = '#ffd66e';
-      g.strokeStyle = 'rgba(74,44,10,.85)'; g.lineWidth = 2.4;
-      g.beginPath();
-      g.moveTo(13, 0); g.lineTo(-7, -9); g.lineTo(-2, 0); g.lineTo(-7, 9);
-      g.closePath(); g.fill(); g.stroke();
-      g.restore();
-      const diaY = player.y - 92 + Math.sin(time * 3.6) * 4;
-      g.save();
-      g.translate(player.x, diaY); g.rotate(Math.PI / 4);
-      g.fillStyle = '#ffd66e';
-      g.strokeStyle = 'rgba(74,44,10,.9)'; g.lineWidth = 2.4;
-      g.fillRect(-7, -7, 14, 14); g.strokeRect(-7, -7, 14, 14);
-      g.restore();
-      if (vehicle) {
-        drawVehicle(g, vehicle, time);
-        const rider = { ...player, y: player.y - 26, moving: false };
-        drawPerson(g, rider, time, { hat: true, satchel: true, sprite: 'courier' });
-      } else {
-        drawPerson(g, player, time, {
-          hat: true, satchel: true, sprite: 'courier',
-          swing: swingT >= 0 ? swingT : null,
-          swordIdle: swingT < 0,
-        });
+    open.delete(node);
+    if (node === goal) break;
+    for (const edge of node.edges) {
+      const nd = nodeD + edge.w;
+      if (nd < (distTo.get(edge.to) ?? Infinity)) {
+        distTo.set(edge.to, nd);
+        prev.set(edge.to, node);
+        open.add(edge.to);
       }
+    }
+  }
+  if (!distTo.has(goal)) return null;
+  const path = [];
+  let node = goal;
+  while (node) {
+    path.unshift({ x: node.x, y: node.y });
+    node = prev.get(node);
+  }
+  return path;
+}
+
+// Resample a polyline into evenly spaced dots for the guide.
+function dotify(points, spacing = 88) {
+  if (points.length < 2) return points;
+  const dots = [{ x: points[0].x, y: points[0].y }];
+  let carry = 0;
+  for (let i = 1; i < points.length; i++) {
+    const a = points[i - 1];
+    const b = points[i];
+    const segLen = dist(a.x, a.y, b.x, b.y);
+    let travelled = spacing - carry;
+    while (travelled < segLen) {
+      const k = travelled / segLen;
+      dots.push({ x: lerp(a.x, b.x, k), y: lerp(a.y, b.y, k) });
+      travelled += spacing;
+    }
+    carry = (carry + segLen) % spacing;
+  }
+  const last = points[points.length - 1];
+  dots.push({ x: last.x, y: last.y });
+  return dots;
+}
+
+function refreshRoute(force = false) {
+  const target = questTarget();
+  G.objective = target
+    ? { x: target.x, y: target.y, name: target.name }
+    : null;
+  if (!target) { G.route = null; return; }
+  if (!force && G.routeTimer > 0) return;
+  G.routeTimer = 0.6;
+  const direct = dist(player.x, player.y, target.x, target.y);
+  if (direct < 300) {
+    G.route = dotify([
+      { x: player.x, y: player.y },
+      { x: target.x, y: target.y },
+    ]);
+    return;
+  }
+  const path = roadPath(player.x, player.y, target.x, target.y);
+  if (!path) {
+    G.route = dotify([
+      { x: player.x, y: player.y },
+      { x: target.x, y: target.y },
+    ]);
+    return;
+  }
+  G.route = dotify([
+    { x: player.x, y: player.y },
+    ...path,
+    { x: target.x, y: target.y },
+  ]);
+}
+
+// ------------------------------------------------------------------
+// Camera
+// ------------------------------------------------------------------
+
+function updateCamera(dt) {
+  if (G.mode === 'title') {
+    // Slow pan across the living market behind the title.
+    cam.zoom = lerp(cam.zoom, 0.72, dt * 1.5);
+    cam.x = 1700 + Math.sin(G.time * 0.07) * 270;
+    cam.y = 1250 + Math.cos(G.time * 0.052) * 130;
+    return;
+  }
+  const targetZoom = mounted ? 0.74 : 0.8;
+  cam.zoom = lerp(cam.zoom, targetZoom, Math.min(1, dt * 3));
+  const lookX = player.x + player.face * 42;
+  const k = Math.min(1, dt * 4.2);
+  cam.x = lerp(cam.x, lookX, k);
+  cam.y = lerp(cam.y, player.y - 18, k);
+  // Clamp so the view never strays far past the valley edge.
+  const halfW = VW / cam.zoom / 2;
+  const halfH = VH / cam.zoom / 2;
+  cam.x = clamp(cam.x, halfW - 240, WORLD.w - halfW + 240);
+  cam.y = clamp(cam.y, halfH - 200, WORLD.h - halfH + 200);
+}
+
+function viewRect() {
+  const w = VW / cam.zoom;
+  const h = VH / cam.zoom;
+  return { x: cam.x - w / 2, y: cam.y - h / 2, w, h, zoom: cam.zoom };
+}
+
+// ------------------------------------------------------------------
+// State assembly for render.js (the `S` contract) + p0/overlay states
+// ------------------------------------------------------------------
+
+function questTitleText() {
+  const q = currentQuest();
+  if (q) return q.tracker;
+  if (G.seventhStage === 'chapel') return 'Deliver the seventh parcel to Hilltop Chapel';
+  if (G.seventhStage === 'wish') return 'Make a wish';
+  if (G.festival) return 'Festival Night — free roam';
+  return SEVENTH.title;
+}
+
+function buildState() {
+  const { night, dusk } = dayAmounts();
+  const zone = zoneAt(player.x, player.y);
+  const q = currentQuest();
+  const target = questTarget();
+  return {
+    time: G.time,
+    dayT: G.dayT,
+    night,
+    dusk,
+    rainAmt: G.rainAmt,
+    cam: { x: cam.x, y: cam.y, zoom: cam.zoom },
+    view: viewRect(),
+    player: {
+      x: player.x, y: player.y, face: player.face,
+      moving: player.moving, running: player.running,
+      swingT: player.swingT, hurtT: player.hurtT,
+      vehicle: player.vehicle, carrying: player.carrying,
+      halo: player.halo,
     },
-  });
-  drawables.sort((a, b) => a.y - b.y);
-  for (const d of drawables) d.fn();
-  // Place labels draw last (v4) so NPCs/trees never clip them; the
-  // avoidance check still hides any that would sit under the HUD.
-  for (const b of BUILDINGS) {
-    if (b.label) label(g, b.label, b.x, b.y + b.h / 2 + 28, view);
-  }
-  label(g, 'Gullspire Light', placeById.lighthouse.x, placeById.lighthouse.y + 52, view);
-  label(g, 'Old Moth Windmill', placeById.windmill.x, placeById.windmill.y + 40, view);
-  label(g, 'Copperdeep Mine', placeById.mine.x, placeById.mine.y + 126, view);
-
-  // Festival string lights across the plaza
-  if (festival || night > 0.55) {
-    const anchors = [[1520, 1120], [1700, 1250], [1880, 1120], [1520, 1380], [1880, 1380]];
-    g.strokeStyle = 'rgba(60,45,30,.8)'; g.lineWidth = 2.4;
-    const cols = ['#ffd66e', '#e2574c', '#7ac74f', '#4fb3c9', '#f2a7bb'];
-    for (let i = 0; i < anchors.length - 1; i++) {
-      const [ax, ay] = anchors[i], [bx, by] = anchors[i + 1];
-      g.beginPath();
-      g.moveTo(ax, ay - 90);
-      g.quadraticCurveTo((ax + bx) / 2, Math.max(ay, by) - 30, bx, by - 90);
-      g.stroke();
-      for (let j = 1; j < 9; j++) {
-        const t = j / 9;
-        const x = (1 - t) * (1 - t) * ax + 2 * (1 - t) * t * ((ax + bx) / 2) + t * t * bx;
-        const y = (1 - t) * (1 - t) * (ay - 90) + 2 * (1 - t) * t * (Math.max(ay, by) - 30) + t * t * (by - 90);
-        g.fillStyle = cols[(j + i) % cols.length];
-        g.beginPath(); g.arc(x, y + 7, 5.4, 0, 7); g.fill();
-      }
-    }
-  }
-
-  // Fireflies in the grove at dusk
-  if (night > 0.3) {
-    for (let i = 0; i < 46; i++) {
-      const fx = 1500 + Math.sin(time * 0.7 + i * 2.39) * 330;
-      const fy = 2100 + Math.cos(time * 0.53 + i * 1.71) * 190;
-      const tw = 0.35 + 0.65 * Math.abs(Math.sin(time * 2.4 + i));
-      g.fillStyle = `rgba(255,236,150,${tw * night})`;
-      g.beginPath(); g.arc(fx, fy, 3.2, 0, 7); g.fill();
-    }
-  }
-
-  for (const p of particles) {
-    g.globalAlpha = 1 - p.life / p.max;
-    g.fillStyle = p.c;
-    g.beginPath(); g.arc(p.x, p.y, p.s, 0, 7); g.fill();
-  }
-  g.globalAlpha = 1;
-  // Damage / reward floaters: outlined, rising, fading — combat feedback
-  // that survives a single screenshot frame.
-  for (const f of floaters) {
-    const t = f.life / f.max;
-    const fy = f.y - t * 56;
-    const scale = f.big ? 1 + Math.max(0, 0.35 - t) * 0.9 : 1;
-    g.save();
-    g.globalAlpha = t < 0.65 ? 1 : 1 - (t - 0.65) / 0.35;
-    g.translate(f.x, fy);
-    g.scale(scale, scale);
-    g.font = `700 ${f.big ? 27 : 19}px "Lantern Display","Palatino Linotype","Book Antiqua",Palatino,Georgia,serif`;
-    g.textAlign = 'center';
-    g.lineWidth = 5; g.strokeStyle = 'rgba(43,32,20,.9)';
-    g.strokeText(f.text, 0, 0);
-    g.fillStyle = f.c;
-    g.fillText(f.text, 0, 0);
-    g.restore();
-  }
-  g.restore();
-
-  // Day / dusk / night tint + warm vignette
-  if (night > 0.02) {
-    // Dusk stays warm (v4): amber-violet rather than flat blue-grey, so
-    // window glow and lantern light carry the frame.
-    g.fillStyle = `rgba(52,38,84,${night * 0.4})`;
-    g.fillRect(0, 0, VW, VH);
-    const duskBand = g.createLinearGradient(0, 0, 0, VH);
-    duskBand.addColorStop(0, `rgba(255,128,72,${night * 0.16})`);
-    duskBand.addColorStop(0.55, `rgba(255,160,90,${night * 0.07})`);
-    duskBand.addColorStop(1, 'rgba(255,160,90,0)');
-    g.fillStyle = duskBand; g.fillRect(0, 0, VW, VH);
-    const warm = g.createRadialGradient(VW / 2, VH / 2, 180, VW / 2, VH / 2, 760);
-    warm.addColorStop(0, `rgba(255,190,90,${night * 0.13})`);
-    warm.addColorStop(1, 'rgba(255,190,90,0)');
-    g.fillStyle = warm; g.fillRect(0, 0, VW, VH);
-  }
-  if (dayT > 0.58 && dayT < 0.84) { // sunset wash, warmest at the top
-    const wash = g.createLinearGradient(0, 0, 0, VH);
-    wash.addColorStop(0, 'rgba(255,126,64,.20)');
-    wash.addColorStop(0.6, 'rgba(255,150,80,.10)');
-    wash.addColorStop(1, 'rgba(255,170,100,.04)');
-    g.fillStyle = wash;
-    g.fillRect(0, 0, VW, VH);
-  }
-  if (raining) {
-    g.strokeStyle = 'rgba(190,220,245,.55)'; g.lineWidth = 2;
-    g.beginPath();
-    for (let i = 0; i < 130; i++) {
-      const x = ((i * 173 + time * 620) % (VW + 120)) - 60;
-      const y = ((i * 271 + time * 880) % (VH + 80)) - 40;
-      g.moveTo(x, y); g.lineTo(x - 7, y + 24);
-    }
-    g.stroke();
-    g.fillStyle = 'rgba(70,90,120,.16)'; g.fillRect(0, 0, VW, VH);
-  }
-  // Beacons and ambient drift sit above the tint so they read at any hour.
-  drawAmbient(cam, night);
-  drawBeacons(cam);
+    npcs: npcs.map((n) => ({
+      id: n.id, name: n.name, role: n.role, x: n.x, y: n.y,
+      color: n.color, face: n.face, moving: n.moving,
+      phase: n.phase, talking: n.talking,
+    })),
+    monsters: monsters.map((m) => ({
+      kind: m.kind, x: m.x, y: m.y, hp: m.hp, maxHp: m.maxHp,
+      face: m.face, phase: m.phase, flash: m.flash, dead: m.dead,
+    })),
+    lanterns: lanterns.map((l) => ({
+      x: l.x, y: l.y, taken: l.taken, phase: l.phase,
+    })),
+    vehicles: vehicles.map((v) => ({
+      id: v.id, name: v.name, x: v.x, y: v.y,
+      color: v.color, ridden: v.ridden,
+    })),
+    particles,
+    floaters,
+    coins: G.coins,
+    lanternCount: G.lanternCount,
+    lanternTotal: LANTERNS.length,
+    stamina: player.stamina,
+    questTitle: questTitleText(),
+    objectiveName: target ? target.name : (G.festival ? 'Lantern Market' : ''),
+    questStage: G.questStage,
+    objective: G.objective,
+    route: G.route,
+    banner: G.banner,
+    toast: G.toast,
+    dialogue: dialogueLine(),
+    prompt: G.prompt,
+    zoneParticle: zone.particle,
+    titleT: G.titleT,
+    wishChoice: G.wishChoice,
+    wishOptions: SEVENTH.wishes,
+    festivalCard: G.festivalCardT > 0,
+    festivalText: G.wish
+      ? `“${G.wish}” — and every lantern in the vale answers.`
+      : 'The Night of Lanterns begins.',
+    hooks: {
+      worldOverlay: (ctx) => {
+        drawP0World(ctx, {
+          time: G.time,
+          prepDone: prepDoneCount(),
+          shortcuts: G.shortcuts,
+          sideTargets: activeSideTargets(),
+          view: viewRect(),
+        }, drawLabel);
+      },
+    },
+    // Extra context render may use if it wants it; the contract above
+    // is the guaranteed surface.
+    quest: q ? { title: q.title, toName: placeById[q.to].name } : null,
+    festival: G.festival,
+    deliveries: G.deliveries,
+  };
 }
 
-// ---------- HUD ----------
-function panel(x, y, w, h, alpha = 0.82) {
-  g.fillStyle = `rgba(34,26,18,${alpha})`;
-  roundRect(g, x, y, w, h, 14); g.fill();
-  g.strokeStyle = 'rgba(246,196,83,.75)'; g.lineWidth = 2.4;
-  roundRect(g, x, y, w, h, 14); g.stroke();
+function p0HudState() {
+  const side = SIDE_QUESTS
+    .filter((q) => G.sideState[q.id])
+    .map((q) => ({
+      done: G.sideState[q.id] === 'done',
+      stage: G.sideState[q.id],
+      title: q.title,
+      targetName: sideTarget(q).name,
+    }));
+  let seventh = null;
+  if (G.seventhStage === 'chapel') seventh = 'deliver to Hilltop Chapel';
+  else if (G.seventhStage === 'wish') seventh = 'make a wish';
+  else if (G.seventhStage === 'done') seventh = 'delivered';
+  return {
+    side,
+    prep: G.prep,
+    prepDone: prepDoneCount(),
+    seventh,
+    wish: G.wish,
+  };
 }
 
-function wrapText(text, x, y, maxW, lineH, maxLines = 3) {
-  const words = text.split(' ');
-  let line = '', lines = 0;
-  for (const word of words) {
-    if (g.measureText(line + word).width > maxW && line) {
-      g.fillText(line, x, y + lines * lineH);
-      line = ''; lines++;
-      if (lines >= maxLines) return;
-    }
-    line += word + ' ';
+function draw() {
+  const S = buildState();
+  if (G.mode === 'title') {
+    // Living market underneath, title art and type over it.
+    drawWorld(g, S, VW, VH);
+    drawTitle(g, S, VW, VH);
+    return;
   }
-  if (line && lines < maxLines) g.fillText(line.trim(), x, y + lines * lineH);
-}
-
-function drawMinimap() {
-  const cx = VW - 96, cy = 96, r = 78;
-  g.save();
-  g.beginPath(); g.arc(cx, cy, r, 0, 7); g.clip();
-  g.drawImage(terrain, 0, 0, WORLD.w * 0.5, WORLD.h * 0.5, cx - r, cy - r * (WORLD.h / WORLD.w), r * 2, r * 2 * (WORLD.h / WORLD.w));
-  const sx = (x) => cx - r + (x / WORLD.w) * r * 2;
-  const sy = (y) => cy - r * (WORLD.h / WORLD.w) + (y / WORLD.h) * r * 2 * (WORLD.h / WORLD.w);
-  for (const p of PLACES) {
-    g.fillStyle = '#fff3d6';
-    g.beginPath(); g.arc(sx(p.x), sy(p.y), 3.4, 0, 7); g.fill();
+  drawWorld(g, S, VW, VH);
+  drawHud(g, S, VW, VH);
+  if (G.overlay) {
+    drawStoryStrip(g, {
+      questIdx: G.questIdx,
+      deliveries: G.deliveries,
+      festival: G.festival,
+      quests: QUESTS,
+    });
   }
-  const target = questTarget();
-  if (target) {
-    g.strokeStyle = 'rgba(255,214,110,.95)'; g.lineWidth = 3;
-    g.setLineDash([2, 7]); g.lineCap = 'round'; g.lineDashOffset = -time * 26;
-    g.beginPath();
-    g.moveTo(sx(player.x), sy(player.y));
-    g.quadraticCurveTo((sx(player.x) + sx(target.x)) / 2,
-      (sy(player.y) + sy(target.y)) / 2 - 16, sx(target.x), sy(target.y));
-    g.stroke(); g.setLineDash([]);
-    g.fillStyle = '#ffd66e';
-    const pulse = 6 + Math.sin(time * 5) * 2;
-    g.beginPath(); g.arc(sx(target.x), sy(target.y), pulse, 0, 7); g.fill();
-    g.strokeStyle = '#8a5a1e'; g.lineWidth = 2; g.stroke();
-  }
-  for (const t of sideTargets()) {
-    g.fillStyle = '#57b6cf';
-    g.beginPath(); g.arc(sx(t.x), sy(t.y), 4.6, 0, 7); g.fill();
-  }
-  g.fillStyle = '#e2574c';
-  g.beginPath(); g.arc(sx(player.x), sy(player.y), 5.4, 0, 7); g.fill();
-  g.strokeStyle = '#fff'; g.lineWidth = 2.2; g.stroke();
-  g.restore();
-  g.strokeStyle = 'rgba(246,196,83,.9)'; g.lineWidth = 3.4;
-  g.beginPath(); g.arc(cx, cy, r, 0, 7); g.stroke();
-  g.fillStyle = 'rgba(34,26,18,.85)';
-  roundRect(g, cx - 50, cy + r - 10, 100, 22, 8); g.fill();
-  g.fillStyle = '#ffe9bd';
-  g.font = '600 11.5px "Lantern Display","Palatino Linotype","Book Antiqua",Palatino,Georgia,serif'; g.textAlign = 'center';
-  g.fillText('LANTERNVALE', cx, cy + r + 5);
-}
-
-// Region banner: big letter-spaced serif name with a rule and subtitle,
-// fading in, holding, then fading out — the classic open-world arrival beat.
-function drawBanner() {
-  if (!banner || showMap) return;
-  const age = time - banner.since;
-  const total = banner.hold ? 1e9 : 4.2;
-  if (age > total) { banner = null; return; }
-  const alpha = banner.hold ? 1
-    : age < 0.7 ? age / 0.7
-    : age > total - 1.1 ? Math.max(0, (total - age) / 1.1) : 1;
-  const rise = banner.hold ? 0 : Math.max(0, 14 - age * 22);
-  const cy = 110 - rise;
-  const cx = 742; // centred in the gap between quest panel and minimap
-  g.save();
-  g.globalAlpha = alpha;
-  g.textAlign = 'center';
-  const regionArt = art[banner.zone.id];
-  if (regionArt) {
-    // AI region art as a banner card (v4): image strip, dark gradient
-    // for legibility, accent border. Falls back to the wash below when
-    // game/assets/region-*.jpg is absent.
-    const bw = 540, bh = 132, bx = cx - bw / 2, by = cy - 68;
-    g.save();
-    roundRect(g, bx, by, bw, bh, 18); g.clip();
-    drawArtCover(regionArt, bx, by, bw, bh);
-    const shade = g.createLinearGradient(0, by, 0, by + bh);
-    shade.addColorStop(0, 'rgba(16,12,8,.42)');
-    shade.addColorStop(0.55, 'rgba(16,12,8,.30)');
-    shade.addColorStop(1, 'rgba(16,12,8,.58)');
-    g.fillStyle = shade; g.fillRect(bx, by, bw, bh);
-    g.restore();
-    g.strokeStyle = banner.zone.accent; g.lineWidth = 2.6;
-    roundRect(g, bx, by, bw, bh, 18); g.stroke();
-  } else {
-    // soft dark wash behind the type so it reads over bright meadows
-    const wash = g.createRadialGradient(cx, cy, 40, cx, cy, 350);
-    wash.addColorStop(0, 'rgba(24,20,14,.5)');
-    wash.addColorStop(1, 'rgba(24,20,14,0)');
-    g.fillStyle = wash;
-    g.fillRect(cx - 360, cy - 86, 720, 172);
-  }
-  try { g.letterSpacing = '5px'; } catch { /* older canvas */ }
-  // Auto-fit between the quest panel and the minimap (letter-spacing is
-  // not counted by measureText, so leave headroom for it).
-  let fontSize = 40;
-  g.font = `700 ${fontSize}px "Lantern Display","Palatino Linotype","Book Antiqua",Palatino,Georgia,serif`;
-  const nameW = g.measureText(banner.zone.name.toUpperCase()).width
-    + banner.zone.name.length * 5;
-  if (nameW > 505) {
-    fontSize = Math.floor(fontSize * 505 / nameW);
-    g.font = `700 ${fontSize}px "Lantern Display","Palatino Linotype","Book Antiqua",Palatino,Georgia,serif`;
-  }
-  g.shadowColor = 'rgba(0,0,0,.65)'; g.shadowBlur = 10; g.shadowOffsetY = 3;
-  g.fillStyle = '#fff6e0';
-  g.fillText(banner.zone.name.toUpperCase(), cx, cy);
-  g.shadowBlur = 0; g.shadowOffsetY = 0;
-  try { g.letterSpacing = '0px'; } catch { /* older canvas */ }
-  // accent rule with a centre diamond
-  const rw = 220;
-  g.strokeStyle = banner.zone.accent; g.lineWidth = 2.6;
-  g.beginPath();
-  g.moveTo(cx - rw, cy + 24); g.lineTo(cx - 18, cy + 24);
-  g.moveTo(cx + 18, cy + 24); g.lineTo(cx + rw, cy + 24);
-  g.stroke();
-  g.fillStyle = banner.zone.accent;
-  g.save();
-  g.translate(cx, cy + 24); g.rotate(Math.PI / 4);
-  g.fillRect(-7, -7, 14, 14);
-  g.restore();
-  g.font = 'italic 17px "Lantern Display","Palatino Linotype","Book Antiqua",Palatino,Georgia,serif';
-  g.fillStyle = '#ffe9bd';
-  g.fillText(banner.zone.sub, cx, cy + 50);
-  g.restore();
-}
-
-function compass(dx, dy) {
-  const dirs = ['E', 'SE', 'S', 'SW', 'W', 'NW', 'N', 'NE'];
-  const idx = Math.round(Math.atan2(dy, dx) / (Math.PI / 4) + 8) % 8;
-  return dirs[idx];
-}
-
-function drawHUD() {
-  // Quest tracker: title, one short objective line, distance + compass,
-  // and a row of delivery pips so progress reads at a glance.
-  panel(16, 16, 348, 112, 0.78);
-  g.fillStyle = '#f6c453';
-  roundRect(g, 16, 16, 6, 112, 3); g.fill();
-  g.textAlign = 'left';
-  g.font = '700 12.5px "Lantern Sans","Trebuchet MS","Segoe UI",Verdana,sans-serif';
-  g.fillText(festival ? '★ FESTIVAL NIGHT ★' : '✉ COURIER QUEST ' + Math.min(questIdx + 1, QUESTS.length) + ' / ' + QUESTS.length, 38, 40);
-  // delivery pips
-  for (let i = 0; i < QUESTS.length; i++) {
-    g.beginPath();
-    g.arc(272 + i * 13, 36, 4.4, 0, 7);
-    g.fillStyle = i < deliveries ? '#ffd66e' : 'rgba(255,243,214,.28)';
-    g.fill();
-    if (i === questIdx && !festival) {
-      g.strokeStyle = '#ffd66e'; g.lineWidth = 2;
-      g.beginPath(); g.arc(272 + i * 13, 36, 7.4, 0, 7); g.stroke();
-    }
-  }
-  g.fillStyle = '#fff3d6';
-  g.font = '700 16.5px "Lantern Display","Palatino Linotype","Book Antiqua",Palatino,Georgia,serif';
-  const q = QUESTS[questIdx];
-  g.fillText(festival ? 'The vale is lit!' : q ? q.title : SEVENTH.title, 38, 67);
-  if (festival) {
-    g.font = '14.5px "Lantern Serif",Georgia,"Times New Roman",serif';
-    g.fillStyle = '#e8d9b8';
-    wrapText('Every delivery done. Wander the vale, gather the last lanterns, enjoy the lights.', 38, 90, 308, 18, 2);
-  } else if (!q) {
-    g.font = '14.5px "Lantern Serif",Georgia,"Times New Roman",serif';
-    g.fillStyle = '#e8d9b8';
-    wrapText(SEVENTH.hook + ' ' + (seventh || ''), 38, 90, 308, 18, 2);
-  } else {
-    const target = questTarget();
-    const dx = target.x - player.x, dy = target.y - player.y;
-    const dist = Math.round(Math.hypot(dx, dy) / 10);
-    // objective diamond + short English objective
-    g.save();
-    g.translate(45, 86); g.rotate(Math.PI / 4);
-    g.fillStyle = '#ffd66e'; g.fillRect(-5, -5, 10, 10);
-    g.restore();
-    g.font = '700 14.5px "Lantern Sans","Trebuchet MS","Segoe UI",Verdana,sans-serif';
-    g.fillStyle = '#ffe9bd';
-    g.fillText(questStage === 'pickup' ? 'Pick up at ' + target.name : q.tracker, 60, 92);
-    g.font = '600 12.5px "Lantern Sans","Trebuchet MS","Segoe UI",Verdana,sans-serif';
-    g.fillStyle = '#e8d9b8';
-    g.fillText(q.item + '  ·  ' + dist + ' m ' + compass(dx, dy) + '  ·  +' + q.pay + ' coins', 60, 113);
-  }
-
-  // Wallet + clock strip under the quest panel
-  panel(16, 136, 348, 38, 0.68);
-  g.font = '700 15.5px "Lantern Sans","Trebuchet MS","Segoe UI",Verdana,sans-serif';
-  g.fillStyle = '#ffd66e';
-  g.fillText('◉ ' + coins + ' coins', 38, 161);
-  g.fillStyle = '#ffb35c';
-  g.fillText('🏮 ' + lanternCount + '/' + lanterns.length, 168, 161);
-  const hours = Math.floor(dayT * 24), mins = Math.floor((dayT * 24 - hours) * 60);
-  g.fillStyle = '#cfe4f2';
-  g.fillText((nightAmount() > 0.5 ? '☾ ' : '☀ ') +
-    String(hours).padStart(2, '0') + ':' + String(mins).padStart(2, '0'), 264, 161);
-
-  drawMinimap();
-  if (started && !showMap) {
-    drawP0Hud(g, { prep, prepDone: prepDone(), seventh, wish,
-      side: SIDE_QUESTS.filter((q) => sideState[q.id]).map((q) => ({
-        title: q.title, stage: sideState[q.id], done: sideState[q.id] === 'done',
-        targetName: placeById[sideState[q.id] === 'pickup' ? q.from : q.to].name })) });
-    drawP0Menu(g, { menu, sideState, prep, coins, lanternCount, owned }, VW, VH);
-  }
-
-  if (overlayOn && !showMap) {
-    drawStoryStrip(g, { questIdx, deliveries, festival, quests: QUESTS });
-    const qNow = QUESTS[questIdx];
+  // The p0 HUD (errands / prep / seventh) stays up even when the
+  // presentation overlay is toggled off with O.
+  drawP0Hud(g, p0HudState());
+  if (G.overlay) {
+    const q = currentQuest();
     drawHotbar(g, {
-      questStage, coins, lanternCount, lanternTotal: lanterns.length, festival,
-      quest: qNow ? { ...qNow, toName: placeById[qNow.to].name } : null,
+      questStage: G.questStage,
+      quest: q
+        ? { toName: placeById[q.to].name }
+        : (G.seventhStage === 'chapel' ? { toName: 'Hilltop Chapel' } : null),
+      coins: G.coins,
+      lanternCount: G.lanternCount,
+      lanternTotal: LANTERNS.length,
+      festival: G.festival,
     }, VW, VH);
     drawDialogueChoices(g, {
-      dialogueActive: !!(dialogue && time < dialogue.until), deliveries,
+      dialogueActive: Boolean(G.dialogue),
+      deliveries: G.deliveries,
+    }, VW, VH);
+    drawActCard(g, { actCard: G.actCard, time: G.time }, VW, VH);
+  }
+  if (G.menu) {
+    drawP0Menu(g, {
+      menu: G.menu,
+      sideState: G.sideState,
+      coins: G.coins,
+      lanternCount: G.lanternCount,
+      owned: G.owned,
+      prep: G.prep,
     }, VW, VH);
   }
-
-  // Stamina (only while it matters)
-  if (!vehicle && player.stamina < 0.98) {
-    g.fillStyle = 'rgba(34,26,18,.7)';
-    roundRect(g, VW / 2 - 76, VH - 88, 152, 11, 6); g.fill();
-    g.fillStyle = '#7ac74f';
-    roundRect(g, VW / 2 - 73, VH - 85.5, 146 * player.stamina, 6, 3); g.fill();
-  }
-
-  // Context prompt
-  let prompt = null;
-  const target = questTarget();
-  if (target && Math.hypot(target.x - player.x, target.y - player.y) < 190) {
-    prompt = questStage === 'pickup' ? 'E — pick up ' + QUESTS[questIdx].item
-      : 'E — deliver to ' + target.name;
-  } else if (near(BOARD.x, BOARD.y, 130)) prompt = 'E — Notice Board (side errands)';
-  else if (near(PREP_BOARD.x, PREP_BOARD.y, 130)) prompt = 'E — Festival Prep Board';
-  else if (near(SHOP.x, SHOP.y - 46, 130)) prompt = 'E — Festival Stall (shop)';
-  else if (sideTargets().some((t) => near(t.x, t.y, 190))) prompt = 'E — side errand';
-  else if (vehicle) prompt = 'E — hop off the ' + vehicle.name;
-  else {
-    const v = nearest(vehicles, 95);
-    const npc = nearest(npcs, 105);
-    if (v) prompt = 'E — ride the ' + v.name;
-    else if (npc) prompt = 'E — talk to ' + npc.name;
-  }
-  if (prompt && started && !showMap && !(dialogue && time < dialogue.until)) {
-    // Pill prompt with a key cap: [E] action, floating over the courier.
-    const action = prompt.replace(/^E — /, '');
-    g.font = '700 15.5px "Lantern Sans","Trebuchet MS","Segoe UI",Verdana,sans-serif';
-    const tw = g.measureText(action).width + 72;
-    const px = VW / 2 - tw / 2, py = VH - 128;
-    g.fillStyle = 'rgba(34,26,18,.9)';
-    roundRect(g, px, py, tw, 38, 19); g.fill();
-    g.strokeStyle = 'rgba(246,196,83,.85)'; g.lineWidth = 2.4;
-    roundRect(g, px, py, tw, 38, 19); g.stroke();
-    // key cap
-    g.fillStyle = '#f6c453';
-    roundRect(g, px + 9, py + 7, 26, 24, 6); g.fill();
-    g.fillStyle = 'rgba(255,255,255,.45)';
-    roundRect(g, px + 9, py + 7, 26, 11, 6); g.fill();
-    g.fillStyle = '#4a3410'; g.textAlign = 'center';
-    g.font = '700 15.5px "Lantern Sans","Trebuchet MS","Segoe UI",Verdana,sans-serif';
-    g.fillText('E', px + 22, py + 25);
-    g.fillStyle = '#ffe9bd'; g.textAlign = 'left';
-    g.fillText(action, px + 45, py + 25);
-  }
-
-  // Dialogue box (with the speaker's portrait when one is wired up)
-  if (dialogue && time < dialogue.until) {
-    panel(230, VH - 104, VW - 460, 82, 0.88);
-    let tx = 258;
-    const face = dialogue.avatar && portraits[dialogue.avatar];
-    if (face) {
-      g.save();
-      roundRect(g, 244, VH - 95, 64, 64, 10); g.clip();
-      g.drawImage(face, 244, VH - 95, 64, 64);
-      g.restore();
-      g.strokeStyle = 'rgba(246,196,83,.9)'; g.lineWidth = 2.4;
-      roundRect(g, 244, VH - 95, 64, 64, 10); g.stroke();
-      tx = 324;
-    }
-    g.textAlign = 'left';
-    g.fillStyle = '#f6c453';
-    g.font = '700 15.5px "Lantern Display","Palatino Linotype","Book Antiqua",Palatino,Georgia,serif';
-    g.fillText(dialogue.name, tx, VH - 76);
-    g.fillStyle = '#fff6e0';
-    g.font = 'italic 16.5px "Lantern Serif",Georgia,"Times New Roman",serif';
-    wrapText(dialogue.text, tx, VH - 50, VW - 230 - tx - 28, 21, 2);
-  }
-
-  if (toast && time < toast.until) {
-    g.font = '700 20px "Lantern Display","Palatino Linotype","Book Antiqua",Palatino,Georgia,serif';
-    const tw = g.measureText(toast.text).width + 40;
-    panel(VW / 2 - tw / 2, 20, tw, 38, 0.88);
-    g.fillStyle = '#ffe9bd'; g.textAlign = 'center';
-    g.fillText(toast.text, VW / 2, 45);
-  }
-
-  // Controls footer
-  g.font = '600 12px "Lantern Sans","Trebuchet MS","Segoe UI",Verdana,sans-serif';
-  g.textAlign = 'left';
-  g.fillStyle = 'rgba(20,16,10,.62)';
-  roundRect(g, 12, VH - 34, 648, 25, 8); g.fill();
-  g.fillStyle = '#f2e6cf';
-  g.fillText('WASD move · Shift run · E interact / ride · Space sword · M map · R rain · N dusk · click to walk', 24, VH - 17);
+  if (G.bigMap) drawBigMap(g, S, VW, VH);
 }
 
-// Tiny landmark icons for the big map (v4): house, tower, sails, anchor…
-function drawMapIcon(x, y, kind) {
-  g.save();
-  g.translate(x, y);
-  g.fillStyle = 'rgba(43,32,20,.88)';
-  g.beginPath(); g.arc(0, 0, 13, 0, 7); g.fill();
-  g.strokeStyle = 'rgba(246,196,83,.95)'; g.lineWidth = 2.2; g.stroke();
-  g.strokeStyle = '#ffe9bd'; g.fillStyle = '#ffe9bd'; g.lineWidth = 2.4; g.lineCap = 'round';
-  if (kind === 'lighthouse') {
-    g.beginPath(); g.moveTo(-4, 8); g.lineTo(-2.4, -6); g.lineTo(2.4, -6); g.lineTo(4, 8); g.closePath(); g.fill();
-    g.beginPath(); g.arc(0, -8.4, 2.6, 0, 7); g.fill();
-  } else if (kind === 'windmill') {
-    g.beginPath();
-    for (let i = 0; i < 4; i++) {
-      const a = i * Math.PI / 2 + 0.6;
-      g.moveTo(0, -1); g.lineTo(Math.cos(a) * 9, -1 + Math.sin(a) * 9);
-    }
-    g.stroke();
-    g.beginPath(); g.moveTo(-4, 9); g.lineTo(0, 1); g.lineTo(4, 9); g.stroke();
-  } else if (kind === 'harbor' || kind === 'dock') { // anchor
-    g.beginPath(); g.arc(0, -6.4, 2.8, 0, 7); g.stroke();
-    g.beginPath();
-    g.moveTo(0, -3.6); g.lineTo(0, 8);
-    g.moveTo(-6, -0.4); g.lineTo(6, -0.4);
-    g.moveTo(-7.4, 3.4); g.quadraticCurveTo(-7, 8.6, 0, 8.6);
-    g.quadraticCurveTo(7, 8.6, 7.4, 3.4);
-    g.stroke();
-  } else if (kind === 'mine') { // pick
-    g.beginPath();
-    g.moveTo(-8, -4); g.quadraticCurveTo(0, -11, 8, -4);
-    g.moveTo(0, -7.4); g.lineTo(-3.4, 8.6);
-    g.stroke();
-  } else if (kind === 'grove') { // lantern
-    g.beginPath(); g.ellipse(0, 0.6, 5.4, 7, 0, 0, 7); g.fill();
-    g.fillRect(-3, -9.4, 6, 3);
-  } else if (kind === 'chapel') { // spire + cross
-    g.beginPath(); g.moveTo(-5, 9); g.lineTo(0, -5); g.lineTo(5, 9); g.closePath(); g.fill();
-    g.beginPath(); g.moveTo(0, -11); g.lineTo(0, -5); g.moveTo(-3, -8.6); g.lineTo(3, -8.6); g.stroke();
-  } else if (kind === 'market') { // stall awning
-    g.beginPath(); g.moveTo(-8.4, -2); g.lineTo(0, -8.4); g.lineTo(8.4, -2); g.closePath(); g.fill();
-    g.beginPath(); g.moveTo(-6, 1.4); g.lineTo(-6, 8.4); g.moveTo(6, 1.4); g.lineTo(6, 8.4);
-    g.moveTo(-6, 8.4); g.lineTo(6, 8.4); g.stroke();
-  } else { // house: bakery / inn / smithy / farm
-    g.beginPath(); g.moveTo(-8, -1.4); g.lineTo(0, -8.6); g.lineTo(8, -1.4); g.closePath(); g.fill();
-    g.fillRect(-5.6, -0.6, 11.2, 8.6);
-    g.fillStyle = 'rgba(43,32,20,.9)';
-    g.fillRect(-1.9, 2.6, 3.8, 5.4);
-  }
-  g.restore();
+// ------------------------------------------------------------------
+// Screenshot compositions (?shot=title|p0|combat|map)
+//
+// Each shot freezes a composed, good-looking moment: time barely
+// moves, entities hold their poses, and the first frame waits for
+// the painted assets (up to three seconds) so captures never catch
+// the hand-drawn fallback mid-load.
+// ------------------------------------------------------------------
+
+function shotCommon() {
+  G.time = 30;
+  G.banner = null;
+  G.toast = null;
+  G.toastQueue = [];
+  G.actCard = null;
+  G.dialogue = null;
+  G.menu = null;
+  G.prompt = null;
 }
 
-function drawBigMap() {
-  g.fillStyle = 'rgba(18,22,30,.72)';
-  g.fillRect(0, 0, VW, VH);
-  const mh = 548, mw = mh * (WORLD.w / WORLD.h);
-  const mx = (VW - mw) / 2, my = (VH - mh) / 2 - 8;
-  panel(mx - 18, my - 58, mw + 36, mh + 104, 0.94);
-  if (art.parchment) {
-    // Painted parchment map as the frame (v7): visible in the margins
-    // around the live terrain map, darkened so the title stays readable.
-    // Missing file keeps the plain panel above.
-    g.save();
-    roundRect(g, mx - 18, my - 58, mw + 36, mh + 104, 14); g.clip();
-    drawArtCover(art.parchment, mx - 18, my - 58, mw + 36, mh + 104);
-    g.fillStyle = 'rgba(34,26,18,.38)';
-    g.fillRect(mx - 18, my - 58, mw + 36, mh + 58);
-    g.fillRect(mx - 18, my + mh, mw + 36, 46);
-    g.restore();
-    g.strokeStyle = 'rgba(246,196,83,.75)'; g.lineWidth = 2.4;
-    roundRect(g, mx - 18, my - 58, mw + 36, mh + 104, 14); g.stroke();
+function setupShot(name) {
+  shotCommon();
+  if (name === 'title') {
+    G.mode = 'title';
+    G.titleT = 3.2; // fade-in complete
+    G.time = 2;
+    G.dayT = 0.655; // golden hour over the market
+    cam.x = 1738;
+    cam.y = 1379;
+    cam.zoom = 0.72;
+    return;
   }
-  g.fillStyle = '#f6c453';
-  g.font = '700 24px "Lantern Display","Palatino Linotype","Book Antiqua",Palatino,Georgia,serif'; g.textAlign = 'center';
-  g.fillText('✦  Map of Lanternvale  ✦', VW / 2, my - 18);
-  g.save();
-  roundRect(g, mx, my, mw, mh, 10); g.clip();
-  g.drawImage(terrain, 0, 0, WORLD.w * 0.5, WORLD.h * 0.5, mx, my, mw, mh);
-  const sx = (x) => mx + (x / WORLD.w) * mw;
-  const sy = (y) => my + (y / WORLD.h) * mh;
-  // route (v4): dark underlay + bold gold dashes + chevrons, matching
-  // the in-world route guide
-  const target = questTarget();
-  if (target) {
-    const ax = sx(player.x), ay = sy(player.y), bx2 = sx(target.x), by2 = sy(target.y);
-    const cxp = (ax + bx2) / 2, cyp = (ay + by2) / 2 - 40;
-    const mapRoute = () => {
-      g.beginPath(); g.moveTo(ax, ay); g.quadraticCurveTo(cxp, cyp, bx2, by2);
-    };
-    g.lineCap = 'round';
-    g.strokeStyle = 'rgba(74,44,10,.75)'; g.lineWidth = 8;
-    g.setLineDash([2, 15]); g.lineDashOffset = -time * 34;
-    mapRoute(); g.stroke();
-    g.strokeStyle = '#ffd66e'; g.lineWidth = 5;
-    mapRoute(); g.stroke(); g.setLineDash([]);
-    for (const t of [0.3, 0.55, 0.8]) {
-      const qx = (1 - t) * (1 - t) * ax + 2 * (1 - t) * t * cxp + t * t * bx2;
-      const qy = (1 - t) * (1 - t) * ay + 2 * (1 - t) * t * cyp + t * t * by2;
-      const ang = Math.atan2(2 * (1 - t) * (cyp - ay) + 2 * t * (by2 - cyp),
-        2 * (1 - t) * (cxp - ax) + 2 * t * (bx2 - cxp));
-      g.save(); g.translate(qx, qy); g.rotate(ang);
-      g.fillStyle = '#ffd66e'; g.strokeStyle = 'rgba(74,44,10,.85)'; g.lineWidth = 2.2;
-      g.beginPath();
-      g.moveTo(13, 0); g.lineTo(-7, -9); g.lineTo(-2, 0); g.lineTo(-7, 9);
-      g.closePath(); g.fill(); g.stroke();
-      g.restore();
-    }
+  G.mode = 'game';
+  G.overlay = params.get('overlay') !== '0';
+
+  if (name === 'p0') {
+    // Market at golden hour, mid-story: second delivery in hand, two
+    // errands active, two prep groups lit so the plaza strings glow.
+    G.dayT = 0.665;
+    G.questIdx = 1;
+    G.questStage = 'deliver';
+    G.deliveries = 1;
+    G.coins = 86;
+    G.lanternCount = 7;
+    G.lanternsCollected = 7;
+    G.sideState = { s1: 'deliver', s3: 'pickup' };
+    G.prep = { light: 3, food: 2, stage: 1, music: 0, sky: 1 };
+    player.x = 1680;
+    player.y = 1322;
+    player.face = 1;
+    player.carrying = true;
+    player.stamina = 88;
+    cam.x = 1700;
+    cam.y = 1246;
+    cam.zoom = 0.8;
+    refreshRoute(true);
+    return;
   }
-  for (const l of lanterns) {
-    if (l.taken) continue;
-    g.fillStyle = 'rgba(255,179,92,.95)';
-    g.beginPath(); g.arc(sx(l.x), sy(l.y), 4.4, 0, 7); g.fill();
+
+  if (name === 'combat') {
+    // Firefly Grove at dusk, sword mid-swing, three monsters close
+    // and hurt, sparks in the air.
+    G.dayT = 0.79;
+    G.questIdx = 5;
+    G.questStage = 'pickup';
+    G.deliveries = 5;
+    G.coins = 64;
+    G.lanternCount = 9;
+    G.lanternsCollected = 9;
+    G.sideState = { s1: 'done', s2: 'done' };
+    G.prep = { light: 3, food: 2, stage: 2, music: 1, sky: 1 };
+    G.shortcuts.ferry = true;
+    player.x = 1732;
+    player.y = 2188;
+    player.face = 1;
+    player.swingT = 0.45;
+    player.stamina = 72;
+    const trio = [
+      { x: 1836, y: 2142, hp: 2 },
+      { x: 1644, y: 2262, hp: 1 },
+      { x: 1796, y: 2300, hp: 3 },
+    ];
+    trio.forEach((spot, i) => {
+      const m = monsters[i];
+      m.x = spot.x;
+      m.y = spot.y;
+      m.hp = spot.hp;
+      m.face = spot.x > player.x ? -1 : 1;
+      m.flash = i === 0 ? 0.16 : 0;
+      m.phase = 1.2 + i * 1.4;
+    });
+    burst(player.x + 62, player.y - 30, 26, '#ffe9bd', 'spark', 210, 1.0);
+    burst(monsters[0].x, monsters[0].y - 20, 14, '#c99ae0', 'spark', 160, 0.9);
+    for (const p of particles) p.t = p.life * rng() * 0.55;
+    cam.x = 1688;
+    cam.y = 2052;
+    cam.zoom = 0.8;
+    refreshRoute(true);
+    return;
   }
-  // Place markers (v4): a small building/landmark icon per kind instead
-  // of a plain dot, and hand-tuned label offsets so the crowded market
-  // centre (bakery / inn / market / smithy) never overlaps.
-  const LABEL_OFF = {
-    market: [0, 30], bakery: [-82, 24], inn: [66, -4], smithy: [52, 22],
-    harbor: [0, -20], lighthouse: [-6, -20], windmill: [34, -20],
-    farm: [0, -20], mine: [0, -20], grove: [0, -20], chapel: [0, -20],
-    dock: [0, -20],
-  };
-  for (const p of PLACES) {
-    drawMapIcon(sx(p.x), sy(p.y), p.kind);
-    const [ox, oy] = LABEL_OFF[p.id] || [0, -20];
-    g.font = '600 14px "Lantern Serif",Georgia,"Times New Roman",serif';
-    g.fillStyle = 'rgba(43,32,20,.88)';
-    const tw = g.measureText(p.name).width + 14;
-    roundRect(g, sx(p.x) + ox - tw / 2, sy(p.y) + oy - 17, tw, 23, 6); g.fill();
-    g.fillStyle = '#ffe9bd'; g.textAlign = 'center';
-    g.fillText(p.name, sx(p.x) + ox, sy(p.y) + oy);
-  }
-  if (target) {
-    g.fillStyle = '#ffd66e';
-    g.beginPath(); g.arc(sx(target.x), sy(target.y), 11 + Math.sin(time * 5) * 2.4, 0, 7); g.fill();
-    g.strokeStyle = '#8a5a1e'; g.lineWidth = 3; g.stroke();
-  }
-  g.fillStyle = '#e2574c';
-  g.beginPath(); g.arc(sx(player.x), sy(player.y), 8.4, 0, 7); g.fill();
-  g.strokeStyle = '#fff'; g.lineWidth = 3; g.stroke();
-  // YOU ARE HERE tag, offset clear of the market labels
-  g.font = '700 14.5px "Lantern Sans","Trebuchet MS","Segoe UI",Verdana,sans-serif'; g.textAlign = 'center';
-  const youW = g.measureText('YOU ARE HERE').width + 18;
-  const youX = sx(player.x) - 118, youY = sy(player.y) - 52;
-  g.strokeStyle = 'rgba(255,243,214,.9)'; g.lineWidth = 2.2;
-  g.beginPath(); g.moveTo(youX + youW / 2 - 6, youY + 12);
-  g.lineTo(sx(player.x) - 7, sy(player.y) - 6); g.stroke();
-  g.fillStyle = '#e2574c';
-  roundRect(g, youX - youW / 2, youY - 13, youW, 25, 7); g.fill();
-  g.strokeStyle = '#fff3d6'; g.stroke();
-  g.fillStyle = '#fff6e0';
-  g.fillText('YOU ARE HERE', youX, youY + 4);
-  // Compass, top-right inside the map
-  const compX = mx + mw - 44, compY = my + 48;
-  g.fillStyle = 'rgba(43,32,20,.82)';
-  g.beginPath(); g.arc(compX, compY, 30, 0, 7); g.fill();
-  g.strokeStyle = 'rgba(246,196,83,.9)'; g.lineWidth = 2.4; g.stroke();
-  g.fillStyle = '#e2574c';
-  g.beginPath();
-  g.moveTo(compX, compY - 22); g.lineTo(compX - 7, compY + 2); g.lineTo(compX + 7, compY + 2);
-  g.closePath(); g.fill();
-  g.fillStyle = '#ffe9bd';
-  g.beginPath();
-  g.moveTo(compX, compY + 22); g.lineTo(compX - 7, compY - 2); g.lineTo(compX + 7, compY - 2);
-  g.closePath(); g.fill();
-  g.font = '700 13px "Lantern Sans","Trebuchet MS","Segoe UI",Verdana,sans-serif';
-  g.fillText('N', compX, compY - 36);
-  // Legend, bottom-left inside the map
-  const legX = mx + 14, legY = my + mh - 104;
-  g.fillStyle = 'rgba(43,32,20,.86)';
-  roundRect(g, legX, legY, 196, 90, 10); g.fill();
-  g.strokeStyle = 'rgba(246,196,83,.8)'; g.lineWidth = 2.2; g.stroke();
-  g.textAlign = 'left';
-  g.font = '600 12.5px "Lantern Sans","Trebuchet MS","Segoe UI",Verdana,sans-serif';
-  g.strokeStyle = '#ffd66e'; g.lineWidth = 4; g.setLineDash([2, 8]); g.lineCap = 'round';
-  g.beginPath(); g.moveTo(legX + 14, legY + 22); g.lineTo(legX + 46, legY + 22); g.stroke();
-  g.setLineDash([]);
-  g.fillStyle = '#ffe9bd'; g.fillText('quest route', legX + 56, legY + 27);
-  g.fillStyle = '#ffd66e';
-  g.beginPath(); g.arc(legX + 30, legY + 46, 8, 0, 7); g.fill();
-  g.strokeStyle = '#8a5a1e'; g.lineWidth = 2.4; g.stroke();
-  g.fillStyle = '#ffe9bd'; g.fillText('objective', legX + 56, legY + 51);
-  g.fillStyle = '#e2574c';
-  g.beginPath(); g.arc(legX + 30, legY + 70, 7, 0, 7); g.fill();
-  g.strokeStyle = '#fff'; g.lineWidth = 2.2; g.stroke();
-  g.fillStyle = 'rgba(255,179,92,.95)';
-  g.beginPath(); g.arc(legX + 112, legY + 70, 5, 0, 7); g.fill();
-  g.fillStyle = '#ffe9bd';
-  g.fillText('you', legX + 46, legY + 75);
-  g.fillText('lantern', legX + 124, legY + 75);
-  g.restore();
-  g.fillStyle = '#e8d9b8';
-  g.font = '14.5px "Lantern Serif",Georgia,"Times New Roman",serif'; g.textAlign = 'center';
-  const q = QUESTS[questIdx];
-  g.fillText(festival ? 'Festival night — the whole vale glows.'
-    : 'Quest: ' + q.title + '  ·  ' + (questStage === 'pickup' ? 'pick up at ' : 'deliver to ') +
-      questTarget().name + '     (M or click to close)', VW / 2, my + mh + 34);
-}
 
-// Title screen over the living market: the world keeps rendering and the
-// camera drifts (see camera()), lettering sits on a soft vignette rather
-// than a box, feature pills spell out the scope, and a real button starts.
-function drawTitle() {
-  if (art.title) {
-    // AI title art (v4): cover-fit with a slow breathing zoom; the
-    // lettering, pills and button below draw over it unchanged.
-    drawArtCover(art.title, 0, 0, VW, VH, 1.04 + Math.sin(time * 0.14) * 0.02);
-  } else {
-    drawWorld();
-  }
-  // Vignette: dark at the edges, clear in the middle where the market is.
-  const vig = g.createRadialGradient(VW / 2, VH * 0.46, 240, VW / 2, VH * 0.52, 820);
-  vig.addColorStop(0, 'rgba(14,20,30,.06)');
-  vig.addColorStop(0.62, 'rgba(14,20,30,.34)');
-  vig.addColorStop(1, 'rgba(10,16,26,.78)');
-  g.fillStyle = vig;
-  g.fillRect(0, 0, VW, VH);
-  const topShade = g.createLinearGradient(0, 0, 0, 330);
-  topShade.addColorStop(0, 'rgba(12,18,28,.62)');
-  topShade.addColorStop(1, 'rgba(12,18,28,0)');
-  g.fillStyle = topShade;
-  g.fillRect(0, 0, VW, 330);
-  const botShade = g.createLinearGradient(0, VH - 250, 0, VH);
-  botShade.addColorStop(0, 'rgba(12,18,28,0)');
-  botShade.addColorStop(1, 'rgba(12,18,28,.72)');
-  g.fillStyle = botShade;
-  g.fillRect(0, VH - 250, VW, 250);
-
-  g.textAlign = 'center';
-  // Lantern crest above the name
-  const crestY = 104 + Math.sin(time * 1.8) * 4;
-  const crestGlow = g.createRadialGradient(VW / 2, crestY, 2, VW / 2, crestY, 64);
-  crestGlow.addColorStop(0, 'rgba(255,214,110,.85)');
-  crestGlow.addColorStop(1, 'rgba(255,214,110,0)');
-  g.fillStyle = crestGlow;
-  g.beginPath(); g.arc(VW / 2, crestY, 64, 0, 7); g.fill();
-  g.fillStyle = '#f6a83c';
-  g.beginPath(); g.ellipse(VW / 2, crestY, 21, 26, 0, 0, 7); g.fill();
-  g.strokeStyle = '#b5542f'; g.lineWidth = 2.6;
-  for (const dx of [-11, 0, 11]) {
-    g.beginPath();
-    g.moveTo(VW / 2 + dx, crestY - 25);
-    g.quadraticCurveTo(VW / 2 + dx * 1.8, crestY, VW / 2 + dx, crestY + 25);
-    g.stroke();
-  }
-  g.fillStyle = '#8a5a1e';
-  g.fillRect(VW / 2 - 10, crestY - 32, 20, 8);
-  g.fillRect(VW / 2 - 10, crestY + 25, 20, 8);
-
-  // The name, letter-spaced with a warm gradient and deep shadow.
-  try { g.letterSpacing = '7px'; } catch { /* older canvas */ }
-  g.font = '700 84px "Lantern Display","Palatino Linotype","Book Antiqua",Palatino,Georgia,serif';
-  const nameGrad = g.createLinearGradient(0, 150, 0, 250);
-  nameGrad.addColorStop(0, '#fff3d6');
-  nameGrad.addColorStop(0.55, '#ffd66e');
-  nameGrad.addColorStop(1, '#e8a83c');
-  g.shadowColor = 'rgba(0,0,0,.72)';
-  g.shadowBlur = 16; g.shadowOffsetY = 5;
-  g.fillStyle = nameGrad;
-  g.fillText('LANTERNVALE', VW / 2, 226);
-  g.shadowBlur = 0; g.shadowOffsetY = 0;
-  try { g.letterSpacing = '0px'; } catch { /* older canvas */ }
-
-  // Rule with centre diamond, then the subtitle.
-  g.strokeStyle = 'rgba(246,196,83,.9)'; g.lineWidth = 2.6;
-  g.beginPath();
-  g.moveTo(VW / 2 - 250, 250); g.lineTo(VW / 2 - 18, 250);
-  g.moveTo(VW / 2 + 18, 250); g.lineTo(VW / 2 + 250, 250);
-  g.stroke();
-  g.save();
-  g.translate(VW / 2, 250); g.rotate(Math.PI / 4);
-  g.fillStyle = '#f6c453'; g.fillRect(-7.5, -7.5, 15, 15);
-  g.restore();
-  g.shadowColor = 'rgba(0,0,0,.7)'; g.shadowBlur = 8; g.shadowOffsetY = 2;
-  g.fillStyle = '#fff6e0';
-  g.font = 'italic 24px "Lantern Display","Palatino Linotype","Book Antiqua",Palatino,Georgia,serif';
-  g.fillText('a tiny open-world courier tale', VW / 2, 288);
-  g.shadowBlur = 0; g.shadowOffsetY = 0;
-
-  // Feature pills: the scope of the world in one glance.
-  const pills = ['✦ 12 locations', '✉ 6 deliveries', '🎒 satchel & tracker', '💬 talk to locals', '☀ day–night ☾'];
-  g.font = '700 15.5px "Lantern Sans","Trebuchet MS","Segoe UI",Verdana,sans-serif';
-  const widths = pills.map((p) => g.measureText(p).width + 30);
-  const totalW = widths.reduce((a, b) => a + b, 0) + (pills.length - 1) * 11;
-  let px = VW / 2 - totalW / 2;
-  const py = 318;
-  pills.forEach((p, i) => {
-    g.fillStyle = 'rgba(30,24,16,.78)';
-    roundRect(g, px, py, widths[i], 34, 17); g.fill();
-    g.strokeStyle = 'rgba(246,196,83,.85)'; g.lineWidth = 2.2;
-    roundRect(g, px, py, widths[i], 34, 17); g.stroke();
-    g.fillStyle = '#ffe9bd';
-    g.fillText(p, px + widths[i] / 2, py + 23);
-    px += widths[i] + 11;
-  });
-
-  // Start button (click anywhere or Enter also works).
-  const bw = 300, bh = 56, bx = VW / 2 - bw / 2, by = 428;
-  const pulse = 0.5 + Math.sin(time * 3.2) * 0.5;
-  g.shadowColor = `rgba(246,168,60,${0.45 + pulse * 0.4})`;
-  g.shadowBlur = 26 + pulse * 16;
-  const btnGrad = g.createLinearGradient(0, by, 0, by + bh);
-  btnGrad.addColorStop(0, '#f6c453');
-  btnGrad.addColorStop(1, '#dd9432');
-  g.fillStyle = btnGrad;
-  roundRect(g, bx, by, bw, bh, 28); g.fill();
-  g.shadowBlur = 0;
-  g.strokeStyle = '#fff3d6'; g.lineWidth = 2.6;
-  roundRect(g, bx, by, bw, bh, 28); g.stroke();
-  g.fillStyle = '#4a2c08';
-  g.font = '700 24px "Lantern Display","Palatino Linotype","Book Antiqua",Palatino,Georgia,serif';
-  g.fillText('▶  Begin the route', VW / 2, by + 37);
-
-  g.shadowColor = 'rgba(0,0,0,.75)'; g.shadowBlur = 7; g.shadowOffsetY = 2;
-  g.fillStyle = '#f2e6cf';
-  g.font = '600 14.5px "Lantern Sans","Trebuchet MS","Segoe UI",Verdana,sans-serif';
-  g.fillText('WASD move · Shift run · E talk / pick up / ride · Space sword · M map', VW / 2, 548);
-  g.fillStyle = 'rgba(242,230,207,.82)';
-  g.font = 'italic 15px "Lantern Serif",Georgia,"Times New Roman",serif';
-  g.fillText('Six deliveries in order, errands in any order — and a seventh parcel with no sender.', VW / 2, 578);
-  g.shadowBlur = 0; g.shadowOffsetY = 0;
-
-  // Courier medallion: that's you, bottom-right (AI portrait, v5).
-  if (portraits.courier) {
-    const cx = VW - 88, cy = VH - 92, r = 50;
-    g.save();
-    g.beginPath(); g.arc(cx, cy, r, 0, 7); g.clip();
-    g.drawImage(portraits.courier, cx - r, cy - r, r * 2, r * 2);
-    g.restore();
-    g.strokeStyle = 'rgba(246,196,83,.95)'; g.lineWidth = 3.4;
-    g.beginPath(); g.arc(cx, cy, r, 0, 7); g.stroke();
-    g.fillStyle = '#ffe9bd';
-    g.font = 'italic 14px "Lantern Serif",Georgia,"Times New Roman",serif';
-    g.shadowColor = 'rgba(0,0,0,.8)'; g.shadowBlur = 6;
-    g.fillText('you, the courier', cx, cy + r + 22);
-    g.shadowBlur = 0;
+  if (name === 'map') {
+    // Big map over a bright market, route to Gullspire visible.
+    G.dayT = 0.44;
+    G.questIdx = 1;
+    G.questStage = 'deliver';
+    G.deliveries = 1;
+    G.coins = 86;
+    G.lanternCount = 7;
+    G.lanternsCollected = 7;
+    G.sideState = { s1: 'deliver' };
+    G.prep = { light: 2, food: 2, stage: 1, music: 0, sky: 1 };
+    player.x = 1700;
+    player.y = 1310;
+    player.carrying = true;
+    G.bigMap = true;
+    cam.x = 1700;
+    cam.y = 1250;
+    cam.zoom = 0.8;
+    refreshRoute(true);
   }
 }
 
-// Festival finale card (v7): the painted lantern-festival art rises as a
-// postcard for a few seconds when the last delivery lights the vale, then
-// fades so the lit world itself is the ending. No art file, no card.
-function drawFestivalCard() {
-  if (!festival || !art.festival || showMap) return;
-  const age = time - festivalAt;
-  if (age > 10) return;
-  const alpha = age < 0.8 ? age / 0.8 : age > 8.6 ? Math.max(0, (10 - age) / 1.4) : 1;
-  const cw = 700, ch = 405, cx = VW / 2 - cw / 2, cy = VH / 2 - ch / 2 - 14;
-  g.save();
-  g.globalAlpha = alpha;
-  g.shadowColor = 'rgba(0,0,0,.6)'; g.shadowBlur = 34; g.shadowOffsetY = 10;
-  g.fillStyle = '#241a10';
-  roundRect(g, cx - 10, cy - 10, cw + 20, ch + 20, 20); g.fill();
-  g.shadowBlur = 0; g.shadowOffsetY = 0;
-  g.save();
-  roundRect(g, cx, cy, cw, ch, 14); g.clip();
-  drawArtCover(art.festival, cx, cy, cw, ch, 1 + Math.min(age, 10) * 0.004);
-  const shade = g.createLinearGradient(0, cy + ch - 150, 0, cy + ch);
-  shade.addColorStop(0, 'rgba(16,12,8,0)');
-  shade.addColorStop(1, 'rgba(16,12,8,.78)');
-  g.fillStyle = shade; g.fillRect(cx, cy, cw, ch);
-  g.restore();
-  g.strokeStyle = 'rgba(246,196,83,.95)'; g.lineWidth = 3;
-  roundRect(g, cx, cy, cw, ch, 14); g.stroke();
-  g.textAlign = 'center';
-  g.shadowColor = 'rgba(0,0,0,.8)'; g.shadowBlur = 9; g.shadowOffsetY = 3;
-  g.fillStyle = '#ffd66e';
-  g.font = '700 36px "Lantern Display","Palatino Linotype","Book Antiqua",Palatino,Georgia,serif';
-  g.fillText('★ FESTIVAL NIGHT ★', VW / 2, cy + ch - 58);
-  g.fillStyle = '#fff6e0';
-  g.font = 'italic 18px "Lantern Display","Palatino Linotype","Book Antiqua",Palatino,Georgia,serif';
-  g.fillText('Every delivery done — the whole vale glows.', VW / 2, cy + ch - 24);
-  g.restore();
-}
+// ------------------------------------------------------------------
+// Main loop
+// ------------------------------------------------------------------
 
-// ---------- main loop ----------
-let last = performance.now();
-function frame(now) {
-  const dt = Math.min(0.05, (now - last) / 1000);
-  last = now;
-  update(dt);
-  if (!started) drawTitle();
-  else {
-    drawWorld();
-    drawBanner(); // under the HUD panels, over the world
-    if (!showMap) drawBeacons(lastCam); // beacon stays readable over the banner wash
-    drawHUD();
-    if (overlayOn) drawActCard(g, { actCard, time }, VW, VH);
-    drawFestivalCard();
-    if (showMap) drawBigMap();
-  }
+let lastTs = null;
+
+function frame(ts) {
   requestAnimationFrame(frame);
+  if (lastTs === null) lastTs = ts;
+  const rawDt = Math.min(0.05, Math.max(0, (ts - lastTs) / 1000));
+  lastTs = ts;
+
+  if (SHOT) {
+    // Hold the composition: only particles drift, very slowly, and
+    // the first frame waits for assets (max ~3s) before painting.
+    G.shotClock += rawDt;
+    updateParticles(rawDt * 0.12);
+    if (!assetsReady() && G.shotClock < 3) return;
+    draw();
+    return;
+  }
+
+  const dt = rawDt;
+  G.time += dt;
+  if (G.mode === 'title') G.titleT += dt;
+  updateToast();
+  updateWorld(dt);
+  updateNpcs(dt, dayAmounts().night);
+  updateMonsters(dt);
+  updateLanterns(dt);
+  updateParticles(dt);
+  if (G.mode === 'game') {
+    updateTravel(dt);
+    updatePlayer(dt);
+    G.routeTimer -= dt;
+    refreshRoute();
+    const hit = currentInteraction();
+    G.prompt = hit ? hit.prompt : null;
+  } else {
+    G.prompt = null;
+  }
+  updateCamera(dt);
+  draw();
 }
+
+if (SHOT) setupShot(SHOT);
 requestAnimationFrame(frame);
