@@ -1,4 +1,8 @@
-# Lanternvale — a tiny open-world courier tale
+# Lanternvale — the town remembers every delivery
+
+**6 deliveries × 5 districts × 30 lanterns × 12 places × 4 errands × 1 letter.**
+Every road you walk leaves a golden lantern trail; every delivery lights
+that district's main lantern for good. The festival map is the one you drew.
 
 [![make.fun bounty](https://make.fun/badge/best-open-world-game-20261224-0000.svg)](https://make.fun/bounty/best-open-world-game-20261224-0000)
 [![rank](https://make.fun/badge/best-open-world-game-20261224-0000/muzi075507/lanternvale/rank.svg)](https://make.fun/bounty/best-open-world-game-20261224-0000)

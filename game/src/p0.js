@@ -152,7 +152,7 @@ export function drawP0Hud(g, st) {
   const x = 16, y = 284, w = 348;
   const rows = Math.max(1, side.length);
   const h = 58 + rows * 19 + (seventh ? 22 : 0);
-  panel(g, x, y, w, h, 0.8);
+  panel(g, x, y, w, h, 0.66);
   g.textAlign = 'left';
   g.fillStyle = '#57b6cf'; g.font = `700 13px ${DISPLAY}`;
   g.fillText('◇ SIDE ERRANDS — free order', x + 20, y + 23);

@@ -24,6 +24,7 @@ import {
   actFor, drawStoryStrip, drawHotbar, drawDialogueChoices, drawActCard,
 } from './overlay.js';
 import { initAudio, sfx } from './audio.js';
+import { updateTrail, lightDistrict, litCount, seedTrail, drawTrail } from './trail.js';
 import {
   assetsReady, drawLabel, drawWorld, drawTitle, drawHud, drawBigMap,
 } from './render.js';
@@ -154,11 +155,20 @@ const player = {
   swingT: 0, hurtT: 0, vehicle: null, carrying: false, halo: false,
   stamina: 100, exhausted: false, invulnT: 0, swingCd: 0,
   kx: 0, ky: 0, // knockback velocity
+  vx: 0, vy: 0, // smoothed movement velocity (accel/decel curves)
+  swingStage: 0, swingShown: 0, comboT: 0, swingQueued: false,
   clickTarget: null,
   phase: 0,
 };
 
 const cam = { x: 1700, y: 1250, zoom: 0.8 };
+// Combat feel: hitstop freezes the world for a beat on contact,
+// shake kicks the camera. Both decay in real time (see frame()).
+const fx = { hitstopT: 0, shakeT: 0, shakeAmp: 0, shakeX: 0, shakeY: 0 };
+function addShake(amp, dur = 0.22) {
+  fx.shakeAmp = Math.max(fx.shakeAmp, amp);
+  fx.shakeT = Math.max(fx.shakeT, dur);
+}
 
 // NPC runtime copies: home anchor from world.js plus wander state.
 const npcs = NPCS.map((def, i) => ({
@@ -191,6 +201,8 @@ const monsters = MONSTER_DEFS.map((def, i) => ({
   kind: def.kind, x: def.x, y: def.y, homeX: def.x, homeY: def.y,
   hp: def.hp, maxHp: def.hp, speed: def.speed,
   face: 1, phase: i * 2.3, flash: 0, dead: false,
+  windupT: 0, lungeT: 0, lungeVx: 0, lungeVy: 0, attackCd: 1 + (i % 4) * 0.4,
+  strafeDir: i % 2 ? 1 : -1,
   tx: def.x, ty: def.y, waitT: i % 3, respawnT: 0, kx: 0, ky: 0,
 }));
 
@@ -229,8 +241,8 @@ function updateToast() {
   }
 }
 
-function floater(x, y, text, color = '#ffd66e') {
-  floaters.push({ x, y, text, color, t: 0 });
+function floater(x, y, text, color = '#ffd66e', big = false) {
+  floaters.push({ x, y, text, color, t: 0, big });
   if (floaters.length > 24) floaters.shift();
 }
 
@@ -511,6 +523,10 @@ function completeDelivery(q, finishedIdx) {
   floater(player.x, player.y - 56, `+${q.pay} coins`);
   burst(player.x, player.y - 30, 18, '#ffd66e', 'coin', 120, 0.9);
   feedPrep(QUEST_PREP[finishedIdx], 1, q.title);
+  if (lightDistrict(placeById[q.to], G.time)) {
+    floater(player.x, player.y - 92, `🏮 The town remembers — ${litCount()} district${litCount() > 1 ? 's' : ''} lit`, '#ffe9bd');
+    burst(player.x, player.y - 60, 26, '#ffcf6e', 'spark', 170, 1.2);
+  }
   if (G.questIdx === 2 || G.questIdx === 4) showActCard();
   if (G.questIdx >= QUESTS.length) {
     G.seventhStage = 'chapel';
@@ -894,7 +910,7 @@ function startGame() {
   G.zoneId = zone.id;
   showBanner(zone);
   showActCard();
-  toast('📦 First delivery: warm rolls, bakery → inn. Follow the gold light.');
+  toast('📦 Follow the gold light to the bakery, press E — your trail lights the town.');
   refreshRoute(true);
 }
 
@@ -965,6 +981,12 @@ window.addEventListener('keydown', (e) => {
   if (k === ' ' || k === 'j') swingSword();
 });
 
+document.querySelectorAll('#touch button').forEach((b) => {
+  b.addEventListener('pointerdown', (e) => {
+    e.preventDefault(); e.stopPropagation();
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: b.dataset.k }));
+  });
+});
 window.addEventListener('keyup', (e) => keys.delete(e.key.toLowerCase()));
 window.addEventListener('blur', () => keys.clear());
 
@@ -1001,9 +1023,15 @@ function updatePlayer(dt) {
   player.hurtT = Math.max(0, player.hurtT - dt);
   player.invulnT = Math.max(0, player.invulnT - dt);
   player.swingCd = Math.max(0, player.swingCd - dt);
+  player.comboT = Math.max(0, player.comboT - dt);
+  if (player.comboT <= 0) player.swingStage = 0;
   if (player.swingT > 0) {
-    player.swingT += dt / 0.32;
+    player.swingT += dt / (player.swingStage === 2 ? 0.38 : 0.3);
     if (player.swingT >= 1) player.swingT = 0;
+  }
+  if (player.swingQueued && player.swingCd <= 0) {
+    player.swingQueued = false;
+    swingSword();
   }
   if (G.teaT > 0) G.teaT -= dt;
 
@@ -1050,12 +1078,28 @@ function updatePlayer(dt) {
   const moving = mx !== 0 || my !== 0;
   player.moving = moving && !locked;
 
-  if (player.moving) {
+  // Acceleration / deceleration curves: velocity eases toward the
+  // input direction instead of snapping, so starts, stops and turns
+  // all carry a little weight. Mounted turns wider and slower.
+  {
     const len = Math.hypot(mx, my) || 1;
-    const speed = playerSpeed(player.running);
+    const speed = player.moving ? playerSpeed(player.running) : 0;
+    const tx = player.moving ? (mx / len) * speed : 0;
+    const ty = player.moving ? (my / len) * speed : 0;
+    const rate = mounted ? 3.2 : (player.moving ? 11 : 13);
+    const k = 1 - Math.exp(-rate * dt);
+    player.vx += (tx - player.vx) * k;
+    player.vy += (ty - player.vy) * k;
+    if (Math.abs(player.vx) < 2) player.vx = 0;
+    if (Math.abs(player.vy) < 2) player.vy = 0;
+  }
+
+  if (player.moving || Math.abs(player.vx) > 4 || Math.abs(player.vy) > 4) {
+    const len = Math.hypot(mx, my) || 1;
+    const speed = Math.hypot(player.vx, player.vy);
     const beforeX = player.x;
     const beforeY = player.y;
-    moveEntity(player, (mx / len) * speed * dt, (my / len) * speed * dt);
+    moveEntity(player, player.vx * dt, player.vy * dt);
     if (player.x === beforeX && player.y === beforeY && player.clickTarget) {
       // Click-to-walk ran head-on into an obstacle (the fountain, a
       // wall corner): sidestep around it instead of grinding. Try
@@ -1068,7 +1112,7 @@ function updatePlayer(dt) {
       if (!slid) player.clickTarget = null;
     }
     if (mx !== 0) player.face = mx > 0 ? 1 : -1;
-    player.phase += dt * (player.running || mounted ? 13 : 9.5);
+    player.phase += dt * (4 + speed * 0.032);
     if (mounted) { mounted.x = player.x; mounted.y = player.y + 16; }
     // Footstep dust / rain splashes.
     if (rng() < dt * 7) {
@@ -1102,34 +1146,76 @@ function updatePlayer(dt) {
 
 function swingSword() {
   if (G.mode !== 'game' || G.dialogue || G.menu || G.bigMap || G.travel) return;
-  if (player.swingCd > 0 || mounted) return;
-  player.swingCd = 0.42;
+  if (mounted) return;
+  if (player.swingCd > 0) {
+    // Input buffer: a press just before recovery chains the combo
+    // instead of being eaten.
+    if (player.swingCd < 0.18) player.swingQueued = true;
+    return;
+  }
+  // Three-stage combo: two quick cuts, then a heavier finisher.
+  // Pausing between swings resets to stage one.
+  const stage = player.comboT > 0 ? player.swingStage : 0;
+  player.swingStage = stage;
+  player.swingShown = stage;
+  player.swingCd = stage === 2 ? 0.56 : 0.38;
+  player.comboT = 1.15;
   player.swingT = 0.001;
   sfx.swing();
+  // Small step-in lunge so attacks close distance and feel committed.
+  const stepIn = stage === 2 ? 190 : 130;
+  player.vx += player.face * stepIn;
   const facing = player.face > 0 ? 0 : Math.PI;
+  const reach = stage === 2 ? 118 : 104;
+  let hits = 0;
   for (const m of monsters) {
     if (m.dead) continue;
     const d = dist(player.x, player.y, m.x, m.y);
-    if (d > 102) continue;
+    if (d > reach) continue;
     const ang = Math.atan2(m.y - player.y, m.x - player.x);
-    if (d > 46 && Math.abs(angleDiff(ang, facing)) > 1.25) continue;
-    hitMonster(m, ang);
+    if (d > 46 && Math.abs(angleDiff(ang, facing)) > 1.3) continue;
+    hitMonster(m, ang, stage);
+    hits++;
   }
+  if (hits > 0) {
+    // Hitstop + shake scale with the combo stage and multi-hits.
+    fx.hitstopT = Math.max(fx.hitstopT, stage === 2 ? 0.085 : 0.045);
+    addShake(stage === 2 ? 7 : 3.5, stage === 2 ? 0.3 : 0.18);
+  }
+  player.swingStage = stage === 2 ? 0 : stage + 1;
+  if (stage === 2) player.comboT = 0.55; // brief breath after finisher
 }
 
-function hitMonster(m, ang) {
-  m.hp -= 1;
-  m.flash = 0.22;
-  m.kx += Math.cos(ang) * 330;
-  m.ky += Math.sin(ang) * 330;
+function hitMonster(m, ang, stage = 0) {
+  const dmg = stage === 2 ? 2 : 1;
+  m.hp -= dmg;
+  m.flash = 0.28;
+  m.windupT = 0; // a solid hit interrupts the telegraphed lunge
+  const kb = stage === 2 ? 560 : 340;
+  m.kx += Math.cos(ang) * kb;
+  m.ky += Math.sin(ang) * kb;
   sfx.hit();
-  burst(m.x, m.y - 18, 8, '#ffe9bd', 'spark', 150, 0.5);
-  if (m.hp > 0) {
-    floater(m.x, m.y - 52, `${m.hp} ♥`, '#ffb35c');
-    return;
+  // Directional sparks spray away from the blade.
+  for (let i = 0; i < (stage === 2 ? 16 : 9); i++) {
+    const a = ang + (rng() - 0.5) * 1.5;
+    const sp = 140 + rng() * 220;
+    spawnParticle({
+      x: m.x, y: m.y - 22,
+      vx: Math.cos(a) * sp, vy: Math.sin(a) * sp - 70,
+      life: 0.32 + rng() * 0.3, color: stage === 2 ? '#ffd66e' : '#ffe9bd',
+      size: 3.6, kind: 'spark',
+    });
   }
+  floater(m.x + (rng() - 0.5) * 26, m.y - 58,
+    stage === 2 ? `-${dmg}!` : `-${dmg}`,
+    stage === 2 ? '#ffd66e' : '#ffffff', stage === 2);
+  if (m.hp > 0) return;
   m.dead = true;
   m.respawnT = 18;
+  m.windupT = 0;
+  m.lungeT = 0;
+  fx.hitstopT = Math.max(fx.hitstopT, 0.1);
+  addShake(8, 0.32);
   sfx.pop();
   const colors = {
     'slime-teal': '#57b6cf', 'slime-amber': '#f6a83c',
@@ -1140,11 +1226,11 @@ function hitMonster(m, ang) {
   const coins = 4 + Math.floor(rng() * 6);
   G.coins += coins;
   sfx.coin();
-  floater(m.x, m.y - 58, `+${coins} coins`);
+  floater(m.x, m.y - 84, `+${coins} coins`);
   if (rng() < 0.26) {
     G.lanternCount++;
     G.lanternsCollected++;
-    floater(m.x, m.y - 84, '+1 lantern 🏮', '#ffb35c');
+    floater(m.x, m.y - 110, '+1 lantern 🏮', '#ffb35c');
     checkLanternMilestones();
   }
 }
@@ -1203,6 +1289,7 @@ function updateNpcs(dt, nightAmt) {
 function updateMonsters(dt) {
   for (const m of monsters) {
     m.flash = Math.max(0, m.flash - dt);
+    m.attackCd = Math.max(0, m.attackCd - dt);
     if (m.dead) {
       m.respawnT -= dt;
       if (m.respawnT <= 0) {
@@ -1210,6 +1297,8 @@ function updateMonsters(dt) {
         m.hp = m.maxHp;
         m.x = m.homeX;
         m.y = m.homeY;
+        m.windupT = 0;
+        m.lungeT = 0;
         burst(m.x, m.y - 16, 12, '#c99ae0', 'spark', 90, 0.7);
       }
       continue;
@@ -1224,46 +1313,90 @@ function updateMonsters(dt) {
     m.phase += dt * (m.kind === 'bat' ? 11 : 6.5);
     const toPlayer = dist(m.x, m.y, player.x, player.y);
     const aggro = G.mode === 'game' && toPlayer < 265 && !G.travel;
-    let tx;
-    let ty;
-    let speed;
-    if (aggro) {
-      tx = player.x;
-      ty = player.y;
-      speed = m.speed * 1.28;
-    } else {
-      m.waitT -= dt;
-      if (dist(m.x, m.y, m.tx, m.ty) < 14 && m.waitT <= 0) {
-        const a = rng() * TAU;
-        m.tx = m.homeX + Math.cos(a) * 130 * rng();
-        m.ty = m.homeY + Math.sin(a) * 100 * rng();
-        m.waitT = 1 + rng() * 2.6;
+
+    // Telegraph -> lunge -> recover. The windup is the readable
+    // promise: squash, "!" and a red ring, then a committed dash
+    // at where the courier stood. Sidestep it and it whiffs.
+    if (m.windupT > 0) {
+      m.windupT -= dt;
+      m.face = player.x >= m.x ? 1 : -1;
+      if (m.windupT <= 0) {
+        const ang = Math.atan2(player.y - m.y, player.x - m.x);
+        const dash = m.kind === 'bat' ? 520 : 430;
+        m.lungeVx = Math.cos(ang) * dash;
+        m.lungeVy = Math.sin(ang) * dash;
+        m.lungeT = 0.34;
+        m.attackCd = 1.6 + rng() * 0.9;
       }
-      tx = m.tx;
-      ty = m.ty;
-      speed = m.speed * 0.42;
-    }
-    const d = dist(m.x, m.y, tx, ty);
-    if (d > 8) {
-      // Hop-gait: slimes and mushrooms move in pulses, bats glide.
-      const hop = m.kind === 'bat'
-        ? 1
-        : 0.25 + Math.max(0, Math.sin(m.phase)) * 1.15;
-      const dx = (tx - m.x) / d;
-      const dy = (ty - m.y) / d;
-      moveEntity(m, dx * speed * hop * dt, dy * speed * hop * dt);
-      if (Math.abs(dx) > 0.15) m.face = dx > 0 ? 1 : -1;
+    } else if (m.lungeT > 0) {
+      m.lungeT -= dt;
+      moveEntity(m, m.lungeVx * dt, m.lungeVy * dt);
+      const decay = Math.exp(-4.5 * dt);
+      m.lungeVx *= decay;
+      m.lungeVy *= decay;
+      if (rng() < dt * 22) {
+        spawnParticle({
+          x: m.x, y: m.y + 12, vx: -m.lungeVx * 0.12, vy: -14,
+          life: 0.35, size: 3.2, kind: 'smoke', color: 'rgba(232,217,184,.75)',
+        });
+      }
+    } else if (aggro && toPlayer > 52 && toPlayer < 175 && m.attackCd <= 0
+        && Math.abs(m.kx) < 60) {
+      m.windupT = m.kind === 'bat' ? 0.36 : 0.48;
+      floater(m.x, m.y - 78, '!', '#e2574c', true);
+    } else {
+      let tx;
+      let ty;
+      let speed;
+      if (aggro) {
+        // Strafe-orbit at mid range instead of beelining into the
+        // blade: circle the courier, flip direction now and then,
+        // and only close in when the lunge is ready.
+        if (rng() < dt * 0.35) m.strafeDir *= -1;
+        const ang = Math.atan2(m.y - player.y, m.x - player.x);
+        const orbitR = m.attackCd > 0 ? 118 : 86;
+        const oa = ang + m.strafeDir * (0.55 + 46 / Math.max(60, toPlayer));
+        tx = player.x + Math.cos(oa) * orbitR;
+        ty = player.y + Math.sin(oa) * orbitR * 0.82;
+        speed = m.speed * 1.32;
+      } else {
+        m.waitT -= dt;
+        if (dist(m.x, m.y, m.tx, m.ty) < 14 && m.waitT <= 0) {
+          const a = rng() * TAU;
+          m.tx = m.homeX + Math.cos(a) * 130 * rng();
+          m.ty = m.homeY + Math.sin(a) * 100 * rng();
+          m.waitT = 1 + rng() * 2.6;
+        }
+        tx = m.tx;
+        ty = m.ty;
+        speed = m.speed * 0.42;
+      }
+      const d = dist(m.x, m.y, tx, ty);
+      if (d > 8) {
+        // Hop-gait: slimes and mushrooms move in pulses, bats glide.
+        const hop = m.kind === 'bat'
+          ? 1
+          : 0.25 + Math.max(0, Math.sin(m.phase)) * 1.15;
+        const dx = (tx - m.x) / d;
+        const dy = (ty - m.y) / d;
+        moveEntity(m, dx * speed * hop * dt, dy * speed * hop * dt);
+        if (Math.abs(dx) > 0.15) m.face = dx > 0 ? 1 : -1;
+      }
     }
     // Contact: no death, no health bar — a bump costs stamina and
     // knocks the courier back, with a breath of invulnerability.
+    // A connecting lunge bumps harder and shakes the camera.
     if (G.mode === 'game' && toPlayer < 44 && player.invulnT <= 0 && !G.travel) {
+      const lunging = m.lungeT > 0;
       player.invulnT = 1.05;
       player.hurtT = 0.45;
       const ang = Math.atan2(player.y - m.y, player.x - m.x);
-      player.kx += Math.cos(ang) * 360;
-      player.ky += Math.sin(ang) * 360;
-      player.stamina = clamp(player.stamina - 14, 0, 100);
+      const kb = lunging ? 520 : 360;
+      player.kx += Math.cos(ang) * kb;
+      player.ky += Math.sin(ang) * kb;
+      player.stamina = clamp(player.stamina - (lunging ? 20 : 14), 0, 100);
       player.clickTarget = null;
+      if (lunging) { addShake(6, 0.28); fx.hitstopT = Math.max(fx.hitstopT, 0.05); }
       sfx.hit();
       floater(player.x, player.y - 56, 'bumped! -stamina', '#e2574c');
       burst(player.x, player.y - 24, 10, '#e2574c', 'spark', 140, 0.55);
@@ -1556,12 +1689,15 @@ function updateCamera(dt) {
     cam.y = 1250 + Math.cos(G.time * 0.052) * 130;
     return;
   }
-  const targetZoom = mounted ? 0.74 : 0.8;
-  cam.zoom = lerp(cam.zoom, targetZoom, Math.min(1, dt * 3));
-  const lookX = player.x + player.face * 42;
-  const k = Math.min(1, dt * 4.2);
+  const targetZoom = mounted ? 0.74 : (player.running ? 0.765 : 0.8);
+  cam.zoom = lerp(cam.zoom, targetZoom, 1 - Math.exp(-2.4 * dt));
+  // Look ahead along actual velocity (not just facing) so the view
+  // leads turns; exponential smoothing keeps it float-free.
+  const lookX = player.x + player.face * 30 + player.vx * 0.34;
+  const lookY = player.y - 18 + player.vy * 0.26;
+  const k = 1 - Math.exp(-3.4 * dt);
   cam.x = lerp(cam.x, lookX, k);
-  cam.y = lerp(cam.y, player.y - 18, k);
+  cam.y = lerp(cam.y, lookY, k);
   // Clamp so the view never strays far past the valley edge.
   const halfW = VW / cam.zoom / 2;
   const halfH = VH / cam.zoom / 2;
@@ -1599,12 +1735,12 @@ function buildState() {
     night,
     dusk,
     rainAmt: G.rainAmt,
-    cam: { x: cam.x, y: cam.y, zoom: cam.zoom },
+    cam: { x: cam.x + fx.shakeX, y: cam.y + fx.shakeY, zoom: cam.zoom },
     view: viewRect(),
     player: {
       x: player.x, y: player.y, face: player.face,
       moving: player.moving, running: player.running,
-      swingT: player.swingT, hurtT: player.hurtT,
+      swingT: player.swingT, swingStage: player.swingShown, hurtT: player.hurtT,
       vehicle: player.vehicle, carrying: player.carrying,
       halo: player.halo,
     },
@@ -1616,6 +1752,7 @@ function buildState() {
     monsters: monsters.map((m) => ({
       kind: m.kind, x: m.x, y: m.y, hp: m.hp, maxHp: m.maxHp,
       face: m.face, phase: m.phase, flash: m.flash, dead: m.dead,
+      windup: m.windupT > 0, lunge: m.lungeT > 0,
     })),
     lanterns: lanterns.map((l) => ({
       x: l.x, y: l.y, taken: l.taken, phase: l.phase,
@@ -1693,10 +1830,12 @@ function draw() {
   if (G.mode === 'title') {
     // Living market underneath, title art and type over it.
     drawWorld(g, S, VW, VH);
+    drawTrail(g, S.cam, G.time, S.night, VW, VH);
     drawTitle(g, S, VW, VH);
     return;
   }
   drawWorld(g, S, VW, VH);
+  drawTrail(g, S.cam, G.time, S.night, VW, VH);
   drawHud(g, S, VW, VH);
   if (G.overlay) {
     drawStoryStrip(g, {
@@ -1760,6 +1899,11 @@ function shotCommon() {
   G.prompt = null;
 }
 
+function trailFlareInn() {
+  // Re-light the inn at shot time so its flare is mid-bloom.
+  lightDistrict({ id: 'inn-flare', x: placeById.inn.x, y: placeById.inn.y, name: placeById.inn.name }, G.time);
+}
+
 function setupShot(name) {
   shotCommon();
   if (name === 'title') {
@@ -1816,7 +1960,9 @@ function setupShot(name) {
     player.y = 2188;
     player.face = 1;
     player.swingT = 0.45;
+    player.swingShown = 2;
     player.stamina = 72;
+    G.overlay = false;
     const trio = [
       { x: 1836, y: 2142, hp: 2 },
       { x: 1644, y: 2262, hp: 1 },
@@ -1828,15 +1974,50 @@ function setupShot(name) {
       m.y = spot.y;
       m.hp = spot.hp;
       m.face = spot.x > player.x ? -1 : 1;
-      m.flash = i === 0 ? 0.16 : 0;
+      m.flash = i === 0 ? 0.24 : 0;
+      m.windupT = i === 1 ? 0.3 : 0;
       m.phase = 1.2 + i * 1.4;
     });
+    floater(monsters[0].x, monsters[0].y - 64, '-2!', '#ffd66e', true);
+    floater(monsters[1].x, monsters[1].y - 84, '!', '#e2574c', true);
     burst(player.x + 62, player.y - 30, 26, '#ffe9bd', 'spark', 210, 1.0);
     burst(monsters[0].x, monsters[0].y - 20, 14, '#c99ae0', 'spark', 160, 0.9);
     for (const p of particles) p.t = p.life * rng() * 0.55;
-    cam.x = 1688;
-    cam.y = 2052;
-    cam.zoom = 0.8;
+    cam.x = 1730;
+    cam.y = 2140;
+    cam.zoom = 0.92;
+    refreshRoute(true);
+    return;
+  }
+
+  if (name === 'trail') {
+    // The mechanism moment: rolls just delivered at the inn, its main
+    // lantern flaring to life, the golden remembered road winding
+    // back through the market to the bakery, hearts still in the air.
+    G.dayT = 0.77;
+    G.questIdx = 1;
+    G.questStage = 'pickup';
+    G.deliveries = 1;
+    G.coins = 36;
+    G.lanternCount = 3;
+    G.lanternsCollected = 3;
+    G.prep = { light: 0, food: 1, stage: 0, music: 0, sky: 0 };
+    player.x = 1652;
+    player.y = 1446;
+    player.face = -1;
+    player.carrying = false;
+    seedTrail(
+      [[1460, 1090], [1520, 1210], [1620, 1330], [1740, 1345], [1760, 1380], [1652, 1446]],
+      [placeById.bakery, placeById.market, placeById.inn],
+      G.time,
+    );
+    trailFlareInn();
+    G.overlay = false;
+    hearts(player.x - 40, player.y - 70, 7);
+    burst(player.x, player.y - 60, 30, '#ffcf6e', 'spark', 190, 1.3);
+    cam.x = 1756;
+    cam.y = 1248;
+    cam.zoom = 0.95;
     refreshRoute(true);
     return;
   }
@@ -1885,7 +2066,20 @@ function frame(ts) {
     return;
   }
 
-  const dt = rawDt;
+  // Hitstop: the world crawls for a beat while real time (and the
+  // shake decay) keeps running, so impacts land with weight.
+  let dt = rawDt;
+  if (fx.hitstopT > 0) {
+    fx.hitstopT -= rawDt;
+    dt = rawDt * 0.07;
+  }
+  if (fx.shakeT > 0) {
+    fx.shakeT -= rawDt;
+    const a = fx.shakeAmp * clamp(fx.shakeT / 0.25, 0, 1);
+    fx.shakeX = (rng() - 0.5) * 2 * a;
+    fx.shakeY = (rng() - 0.5) * 2 * a;
+    if (fx.shakeT <= 0) { fx.shakeAmp = 0; fx.shakeX = 0; fx.shakeY = 0; }
+  }
   G.time += dt;
   if (G.mode === 'title') G.titleT += dt;
   updateToast();
@@ -1897,6 +2091,7 @@ function frame(ts) {
   if (G.mode === 'game') {
     updateTravel(dt);
     updatePlayer(dt);
+    updateTrail(player, G.time);
     G.routeTimer -= dt;
     refreshRoute();
     const hit = currentInteraction();

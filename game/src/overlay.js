@@ -38,8 +38,8 @@ function panel(g, x, y, w, h, alpha = 0.88) {
 export function drawStoryStrip(g, st) {
   const { questIdx, deliveries, festival, quests } = st;
   const act = actFor(questIdx, festival);
-  const x = 16, y = 182, w = 348, h = 92;
-  panel(g, x, y, w, h, 0.8);
+  const x = 16, y = 182, w = 348, h = 84;
+  panel(g, x, y, w, h, 0.66);
   g.textAlign = 'left';
   g.fillStyle = '#ffd66e';
   g.font = `700 14.5px ${DISPLAY}`;

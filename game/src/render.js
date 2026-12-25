@@ -3088,10 +3088,28 @@ function drawMonster(g, m, S) {
   const squash = flying ? 1 : 1 + Math.sin(time * 9.2 + phase) * 0.09;
   const footY = m.y + 15;
   groundShadow(g, m.x, footY + 2, flying ? 20 : 27, 8, flying ? 0.16 : 0.26);
+  if (m.windup) {
+    // Telegraph: pulsing red ring + shrinking inner ring counts
+    // down to the lunge, so the dash is always dodgeable on sight.
+    const pulse = 0.72 + 0.28 * Math.sin(time * 26 + phase);
+    g.save();
+    g.strokeStyle = `rgba(226,87,76,${0.85 * pulse})`;
+    g.lineWidth = 4;
+    ellipse(g, m.x, footY + 2, 46, 15);
+    g.stroke();
+    g.strokeStyle = 'rgba(255,120,100,.9)';
+    g.lineWidth = 2.4;
+    ellipse(g, m.x, footY + 2, 46 * pulse, 15 * pulse);
+    g.stroke();
+    g.restore();
+  }
   const sprite = assetImage(MONSTER_SPRITES[m.kind] || '');
   g.save();
   g.translate(m.x, footY + hop);
-  g.scale((m.face || 1) * (2 - squash) * 0.96, squash);
+  // Windup crouches and trembles; the lunge stretches along facing.
+  const crouch = m.windup ? 0.78 + Math.sin(time * 40 + phase) * 0.04 : 1;
+  const stretch = m.lunge ? 1.22 : 1;
+  g.scale((m.face || 1) * (2 - squash) * 0.96 * stretch / crouch, squash * crouch);
   if (sprite) {
     drawSprite(g, sprite, 0, 0, m.kind === 'bat' ? 72 : 68);
   } else if (m.kind === 'bat') {
@@ -3107,7 +3125,7 @@ function drawMonster(g, m, S) {
   circle(g, 0, -24, 5.4);
   g.fill();
   if (m.flash > 0) {
-    g.globalAlpha = clamp(m.flash, 0, 1) * 0.85;
+    g.globalAlpha = clamp(m.flash * 2.6, 0, 1) * 0.9;
     g.fillStyle = '#ffffff';
     ellipse(g, 0, -26, 30, 27);
     g.fill();
@@ -3414,6 +3432,8 @@ function drawPlayer(g, S) {
     const t = clamp(p.swingT, 0, 1);
     const cx = p.x + face * 8;
     const cy = footY - 42 - rideLift;
+    const finisher = p.swingStage === 2;
+    const arcR = finisher ? 86 : 66;
     const start = -2.25;
     const sweep = 2.5 * t;
     g.save();
@@ -3423,10 +3443,12 @@ function drawPlayer(g, S) {
       const gt = clamp(t - ghost * 0.09, 0, 1);
       const a0 = start + 2.5 * gt - 0.85;
       const a1 = start + 2.5 * gt;
-      g.fillStyle = `rgba(190,230,248,${0.34 - ghost * 0.1})`;
+      g.fillStyle = finisher
+        ? `rgba(255,214,110,${0.5 - ghost * 0.13})`
+        : `rgba(190,230,248,${0.34 - ghost * 0.1})`;
       g.beginPath();
       g.moveTo(0, 0);
-      g.arc(0, 0, 66, a0, a1);
+      g.arc(0, 0, arcR, a0, a1);
       g.closePath();
       g.fill();
     }
@@ -3436,7 +3458,7 @@ function drawPlayer(g, S) {
     g.lineCap = 'round';
     g.beginPath();
     g.moveTo(Math.cos(bladeA) * 14, Math.sin(bladeA) * 14);
-    g.lineTo(Math.cos(bladeA) * 68, Math.sin(bladeA) * 68);
+    g.lineTo(Math.cos(bladeA) * (arcR + 2), Math.sin(bladeA) * (arcR + 2));
     g.stroke();
     g.strokeStyle = GOLD;
     g.lineWidth = 4;
@@ -3616,8 +3638,8 @@ function drawFloaters(g, S) {
     g.save();
     g.globalAlpha = alpha;
     g.translate(f.x, f.y - rise);
-    g.scale(pop, pop);
-    g.font = `700 21px ${SANS}`;
+    g.scale(pop * (f.big ? 1.55 : 1), pop * (f.big ? 1.55 : 1));
+    g.font = `800 21px ${SANS}`;
     g.lineWidth = 5;
     g.strokeStyle = 'rgba(43,32,19,.88)';
     g.lineJoin = 'round';
@@ -4129,7 +4151,7 @@ export function drawTitle(g, S, VW, VH) {
   g.fillStyle = '#ffe9bd';
   g.shadowColor = 'rgba(20,12,6,.8)';
   g.shadowBlur = 10;
-  g.fillText('a tiny open-world courier tale', cx, ruleY + 44);
+  g.fillText('the town remembers every delivery', cx, ruleY + 44);
   g.shadowBlur = 0;
   // Breathing begin prompt.
   const breathe = 0.62 + 0.38 * Math.sin(time * 2.3);
