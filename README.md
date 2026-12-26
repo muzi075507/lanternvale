@@ -1,77 +1,53 @@
-# Lanternvale — the town remembers every delivery
+# RUSTCORE — press V, enter the cockpit
 
-**6 deliveries × 5 districts × 30 lanterns × 12 places × 4 errands × 1 letter.**
-Every road you walk leaves a golden lantern trail; every delivery lights
-that district's main lantern for good. The festival map is the one you drew.
+**4 regions × 6 guns × 5 NPCs × 3 bosses × 5 chapters.**
+Command from above, kill from inside: god view scans, marks weak points,
+launches swarm missiles and lays magnetic mines; first-person cockpit
+fires the railgun into glowing cores. Some enemies cannot be beaten
+without switching — the shield warden only flips when mined from above,
+then its belly core can only be shot from the cockpit.
 
 [![make.fun bounty](https://make.fun/badge/best-open-world-game-20261224-0000.svg)](https://make.fun/bounty/best-open-world-game-20261224-0000)
 [![rank](https://make.fun/badge/best-open-world-game-20261224-0000/muzi075507/lanternvale/rank.svg)](https://make.fun/bounty/best-open-world-game-20261224-0000)
 [![reward](https://make.fun/badge/best-open-world-game-20261224-0000/muzi075507/lanternvale/reward.svg)](https://make.fun/bounty/best-open-world-game-20261224-0000)
 
-An original open-world game that plays offline in a desktop browser.
-You are the courier of Lanternvale, a hand-placed valley town: cross it
-on foot, by bicycle, or in the parcel cart; carry six deliveries in story order between
-the harbor, market, farm, mine, chapel and lighthouse; take free side
-errands from the market notice board in any order; feed the festival
-prep board; spend coins and lanterns at the festival stall; open raft,
-mine-cart and zipline shortcuts; gather twenty stray paper lanterns;
-and deliver the seventh parcel — the one nobody remembers sending.
+An original 3D open-world mech game that plays offline in a desktop
+browser (Three.js vendored locally, no network, no build step).
+You are "Crow", a scavenger piloting the hand-built mech Iron Crow across
+a rusted wasteland after the Rust Day: four regions (scavenger camp,
+salt canyon, sunken factory, furnace arena), five NPCs with dialogue and
+services, six weapons with distinct effects and elemental counters,
+three multi-phase bosses, a five-chapter quest line, backpack and
+crafting, minimap, synthesized WebAudio music and effects, and a slim
+translucent collapsible HUD that keeps the center of the screen clear.
 
 ## Play
 
-Open `game/index.html` in Chrome (or serve the folder: `node serve.ts`,
-then visit http://localhost:8080). No network, no build step.
+Serve the folder (ES modules need http) or open via any static server:
 
-- **WASD / arrows** move · **Shift** run · **E** talk / pick up / ride
-- **Space / J** swing your sword at wild monsters
-- **M** big map with route · **R** rain · **N** skip to dusk · **O** overlay on/off
-- **E** at the notice board / prep board / festival stall opens menus (**1–4** choose)
-- **Click** anywhere to walk there
+- `npx serve game` or `python3 -m http.server -d game`, then open the page.
+
+- **WASD** move · **V** god view / first-person cockpit
+- **Mouse drag** look · **Click** fire · **1–6** switch weapon
+- **Q** scan / swarm missiles (god view) · **E** magnetic mines
+- **F** talk · **B** backpack · **H** repair kit · **G** energy cell
+- **U** hide/show UI · **M** mute · **N** advance quest chapter
 
 ## What's in the world
 
-- A 3400×2500 valley: Saltwind Harbor, Lantern Market, Barleybrook Farm,
-  Copperdeep Mine, Gullspire Light, Old Moth Windmill, Hilltop Chapel,
-  Firefly Grove and more, joined by roads and a river bridge
-- Six chained delivery quests (order-locked) plus four free side errands,
-  a five-group festival prep board that strings lights across the plaza
-  as it fills, a coin/lantern shop (rolls, tea, courier boots, lantern
-  charm), three permanent shortcuts (river raft, mine cart, windmill
-  zipline), and the seventh-parcel letter ending with a wish choice,
-  in a three-act story (Act I First Light,
-  Act II The Town Wakes, Act III The Night of Lanterns) with a dotted
-  route guide, a quest tracker (objective, distance, compass, progress
-  pips, festival countdown, six-delivery checklist), dialogue reply
-  choices with friendship hearts, a read-only satchel hotbar (parcel /
-  lanterns / coins), act title cards, and a pillar of light over the
-  current objective — the presentation overlay toggles with **O**
-- Five regions with their own palettes and ambient drift — teal harbor
-  spray, market blossom petals, slate ridge, golden farm fields,
-  deep-teal firefly grove, rust-red copper scree at the mine — each
-  announced by a serif name banner on entry
-- A title screen over the living, slowly panning market
-- Light swordplay: lantern-core slimes (teal and violet in the grove,
-  amber on the mine scree), a grove mushroom and a lantern bat hop
-  after you; pop them for coins and paper lanterns (the delivery
-  route never requires a fight)
-- Twelve NPCs with three lines of dialogue each (talk again to hear the
-  next), boats, a rotating lighthouse beam,
-  turning windmill sails, market stalls and a fountain
-- Day cycle with dusk and night lights, rain, fireflies, festival lights
-- Minimap + full map, stamina, coins, collectible lanterns
-- World art drawn in Canvas 2D, all sound synthesized with WebAudio,
-  plus AI-generated paintings (SDXL on free GPUs) in `game/assets/`:
-  the title-screen panorama, five region banner cards, portraits for
-  the courier, Mabel the baker, Pell the smith and the Gullspire
-  keeper, a lantern-festival finale card, a parchment frame for the
-  big map, seamless ground textures, character sprites and painted
-  monster sprites, and painted building cut-outs for the bakery,
-smithy forge, harbor sheds, farmhouse, chapel and lighthouse.
-  Delete the folder and the hand-drawn Canvas scene shows instead
+- Dual-view exclusive abilities: scanning, part-tearing and heat
+  management borrowed from Armored Core VI (ACS stagger), Horizon
+  (component removal), Titanfall 2 (battery/core) and MechWarrior (heat)
+- True skeletal animation (18-bone mech, 15-bone boss with jaw),
+  procedural rust textures, PBR materials, eclipse sky, factory-city
+  skyline, lava cracks, searchlights and ember particles — zero
+  external assets
+- Weapon/attack/dialogue effects, damage numbers, combo counter,
+  hitstop, screen shake, health/energy/heat bars, backpack, minimap
 
 ## Layout
 
-- `game/` — the static game (`index.html` + `src/` ES modules)
+- `game/` — the static game (`index.html` + `main.js` + vendored Three.js)
 - `screenshots/` — real renders of the game
 - `main.ts` — hands the entry in: copies `game/` + `screenshots/` to the
   output directory and writes `dossier.json` via `vendor/makefun-game.ts`

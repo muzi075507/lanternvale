@@ -1,34 +1,26 @@
-<!doctype html>
-<html lang="en">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Lanternvale — a tiny open-world courier tale</title>
+<!doctype html><html lang="zh"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>RUSTCORE v10 — UI 瘦身版</title>
 <style>
-  /* Storybook type, bundled locally (no network): Noto Serif Display for
-     titles/banners, Noto Serif for dialogue/body, Noto Sans for HUD.
-     Subset woff2 under assets/fonts/, SIL OFL 1.1 — see assets/fonts/OFL.txt. */
-  @font-face{font-family:'Lantern Display';src:url('assets/fonts/display-bold.woff2') format('woff2');font-weight:700;font-display:swap;}
-  @font-face{font-family:'Lantern Display';src:url('assets/fonts/display-semibold.woff2') format('woff2');font-weight:600;font-display:swap;}
-  @font-face{font-family:'Lantern Display';src:url('assets/fonts/display-italic.woff2') format('woff2');font-style:italic;font-display:swap;}
-  @font-face{font-family:'Lantern Serif';src:url('assets/fonts/serif-regular.woff2') format('woff2');font-display:swap;}
-  @font-face{font-family:'Lantern Serif';src:url('assets/fonts/serif-semibold.woff2') format('woff2');font-weight:600;font-display:swap;}
-  @font-face{font-family:'Lantern Serif';src:url('assets/fonts/serif-italic.woff2') format('woff2');font-style:italic;font-display:swap;}
-  @font-face{font-family:'Lantern Sans';src:url('assets/fonts/sans-semibold.woff2') format('woff2');font-weight:600;font-display:swap;}
-  @font-face{font-family:'Lantern Sans';src:url('assets/fonts/sans-bold.woff2') format('woff2');font-weight:700;font-display:swap;}
-  html,body{margin:0;padding:0;background:#16222e;height:100%;overflow:hidden;
-    font-family:'Lantern Serif',Georgia,'Times New Roman',serif;}
-  #wrap{position:fixed;inset:0;display:flex;align-items:center;justify-content:center;
-    background:radial-gradient(1200px 700px at 50% 40%,#24405a,#101a24);}
-  canvas{display:block;box-shadow:0 18px 60px rgba(0,0,0,.55);border-radius:6px;background:#7db35c;width:min(100vw,177.78vh);height:min(56.25vw,100vh);touch-action:none;}
-  #touch{position:fixed;right:14px;bottom:14px;display:none;gap:10px;z-index:5;}
-  #touch button{width:58px;height:58px;border-radius:50%;border:2px solid rgba(246,196,83,.8);background:rgba(34,26,18,.72);color:#ffe9bd;font:700 15px 'Lantern Sans',sans-serif;}
-  @media (pointer:coarse){#touch{display:flex;}}
+html,body{margin:0;height:100%;overflow:hidden;background:#1a0f0c;font-family:Arial,"Microsoft YaHei",sans-serif}
+#app{position:fixed;inset:0}canvas{display:block}
+.hud{position:fixed;z-index:5;color:#ffe9d2;text-shadow:0 2px 8px #000;pointer-events:none}
+#title{top:18px;left:22px}#title b{font-size:30px;letter-spacing:3px;color:#ffb35c}
+#title span{display:block;margin-top:4px;font-size:13px;letter-spacing:1px;opacity:.92}
+#bars{left:22px;bottom:22px;width:300px}.bar{height:12px;background:#0009;border:1px solid #ffb35c88;margin:6px 0;transform:skewX(-14deg)}
+.bar i{display:block;height:100%;background:linear-gradient(90deg,#ff5a36,#ffb35c)}
+.bar.c i{background:linear-gradient(90deg,#159a92,#54e0d2)}
+#bossbar{top:24px;left:50%;transform:translateX(-50%);width:min(620px,70vw);text-align:center}
+#bossbar .bar{height:14px}#bossbar b{letter-spacing:4px;color:#ffcf9e}
+#help{right:22px;bottom:22px;text-align:right;font-size:13px;line-height:1.7;opacity:.95}
+#cross{left:50%;top:50%;transform:translate(-50%,-50%);font-size:26px;color:#54e0d2;display:none}
+#frame{position:fixed;inset:0;z-index:4;pointer-events:none;display:none;background:radial-gradient(ellipse at center,transparent 52%,rgba(4,20,22,.28) 78%,rgba(2,10,12,.78) 100%);box-shadow:inset 0 0 0 3px rgba(84,224,210,.35),inset 0 0 90px rgba(84,224,210,.25)}
 </style>
-</head>
-<body>
-<div id="wrap"><canvas id="game" width="1280" height="720"></canvas></div>
-<div id="touch"><button data-k="m" aria-label="Map">Map</button><button data-k=" " aria-label="Sword">⚔</button><button data-k="e" aria-label="Interact">E</button></div>
-<script type="module" src="src/main.js"></script>
-</body>
-</html>
+<script type="importmap">{"imports":{"three":"./vendor/three.module.js","three/addons/":"./vendor/addons/"}}</script>
+</head><body><div id="app"></div><div id="frame"></div>
+<div class="hud" id="title"><b>RUSTCORE</b><span>锈核荒原 v10 · UI缩小半透明 · U 隐藏界面</span></div>
+<div class="hud" id="bossbar"><b>锈核守卫 · 熔炉巨口</b><div class="bar"><i style="width:72%"></i></div></div>
+<div class="hud" id="bars">装甲<div class="bar"><i style="width:82%"></i></div>核心<div class="bar c"><i style="width:64%"></i></div></div>
+<div class="hud" id="help">WASD 移动 · V 上帝/第一视角<br>鼠标拖动环顾 · 点击 磁轨炮攻击</div>
+<div class="hud" id="cross">＋</div>
+<script type="module" src="./main.js"></script></body></html>

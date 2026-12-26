@@ -1,4 +1,4 @@
-// Lanternvale entry point (Node 22, standard library only).
+// RUSTCORE entry point (Node 22, standard library only).
 //
 // The game itself is the static site under game/ — open game/index.html in a
 // desktop browser and it plays offline. This program hands the entry in: it
@@ -12,7 +12,7 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { buildDossier, DossierError, type DossierCaps } from './vendor/makefun-game.ts';
 
-const ENTRY_BANNER = 'Lanternvale — a tiny open-world courier tale (make.fun best-open-world-game-20261224-0000)';
+const ENTRY_BANNER = 'RUSTCORE — press V, enter the cockpit (make.fun best-open-world-game-20261224-0000)';
 const here = fileURLToPath(new URL('.', import.meta.url));
 const out = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
 
@@ -44,7 +44,7 @@ const gameStats = countFiles(join(out, 'game'));
 const shotCount = readdirSync(join(out, 'screenshots')).length;
 console.error(ENTRY_BANNER);
 console.error(
-  `Lanternvale: copied ${gameStats.files} game files (${gameStats.bytes} bytes) and ${shotCount} screenshots to ${out}`,
+  `RUSTCORE: copied ${gameStats.files} game files (${gameStats.bytes} bytes) and ${shotCount} screenshots to ${out}`,
 );
 
 // Scorer caps from the kit: at most 4 screenshots of 256 KiB, game/ at most
@@ -60,10 +60,10 @@ const caps: DossierCaps = {
 try {
   const dossier = buildDossier(out, caps);
   writeFileSync(join(out, 'dossier.json'), dossier);
-  console.error(`Lanternvale: dossier.json written (${dossier.length} bytes)`);
+  console.error(`RUSTCORE: dossier.json written (${dossier.length} bytes)`);
 } catch (err) {
   if (err instanceof DossierError) {
-    console.error(`Lanternvale: dossier refused: ${err.message}`);
+    console.error(`RUSTCORE: dossier refused: ${err.message}`);
     process.exitCode = 1;
   } else {
     throw err;
